@@ -1,8 +1,8 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HomeFileBackup.Core;
 
-if (args.Length >= 2 && string.Equals(args[0], "config", StringComparison.OrdinalIgnoreCase) &&
-    string.Equals(args[1], "init", StringComparison.OrdinalIgnoreCase))
+if (args.Length >= 2 && Is(args[0], "config") && Is(args[1], "init"))
 {
     if (args.Length < 5)
     {
@@ -22,10 +22,16 @@ if (args.Length >= 2 && string.Equals(args[0], "config", StringComparison.Ordina
         MachineId = Environment.MachineName,
         RepositoryPath = Path.GetFullPath(args[3]),
         Sources = args.Skip(4)
-            .Select((source, index) => new SourceDefinition
+            .Select((source, index) =>
             {
-                Id = $"source-{index + 1}",
-                Path = Path.GetFullPath(source)
+                var fullPath = Path.GetFullPath(source);
+                var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
+                return new SourceDefinition
+                {
+                    Id = $"source-{index + 1}",
+                    Name = string.IsNullOrWhiteSpace(name) ? $"Source {index + 1}" : name,
+                    Path = fullPath
+                };
             })
             .ToList()
     };
@@ -39,26 +45,36 @@ if (args.Length >= 2 && string.Equals(args[0], "config", StringComparison.Ordina
         Console.WriteLine($"Source roots: {configuration.Sources.Count}");
         return 0;
     }
-    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+    catch (Exception exception) when (IsExpectedIo(exception))
     {
         Console.Error.WriteLine($"Could not create configuration: {exception.Message}");
         return 1;
     }
 }
 
-if (args.Length < 2 || !string.Equals(args[0], "scan", StringComparison.OrdinalIgnoreCase))
+var command = args.FirstOrDefault();
+if (command is null)
 {
-    Console.WriteLine("HomeFileBackup — source scanner");
-    Console.WriteLine();
-    Console.WriteLine("Usage:");
-    Console.WriteLine("  HomeFileBackup.Cli config init <config-file> <repository-path> <source-folder> [source-folder ...]");
-    Console.WriteLine("  HomeFileBackup.Cli scan <folder> [folder ...]");
+    PrintUsage();
     return 0;
 }
 
-var scanner = new SourceScanner();
-var exitCode = 0;
-using var cancellation = new CancellationTokenSource();
+if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup") &&
+    !Is(command, "list") && !Is(command, "restore"))
+{
+    PrintUsage();
+    return 0;
+}
+
+if (Is(command, "scan-config") && args.Length != 2 ||
+    (Is(command, "backup") || Is(command, "list")) && args.Length != 2 ||
+    Is(command, "restore") && args.Length != 4)
+{
+    PrintUsage();
+    return 1;
+}
+
+var cancellation = new CancellationTokenSource();
 Console.CancelKeyPress += (_, eventArgs) =>
 {
     eventArgs.Cancel = true;
@@ -67,15 +83,170 @@ Console.CancelKeyPress += (_, eventArgs) =>
 
 try
 {
-    foreach (var root in args.Skip(1))
+    if (Is(command, "scan"))
     {
-        Console.WriteLine($"Scanning: {root}");
-        var result = scanner.Scan(
-            root,
-            progress => Console.Write($"\r  {progress.FilesInspected:N0} files, {progress.DirectoriesVisited:N0} folders; {Path.GetFileName(progress.CurrentPath)}"),
+        return await RunDirectScanAsync(args.Skip(1).ToArray(), cancellation.Token);
+    }
+
+    var configuration = await BackupConfigurationStore.LoadAsync(args[1], cancellation.Token);
+    var repository = new BackupRepository(configuration);
+
+    if (Is(command, "scan-config"))
+    {
+        return await RunConfiguredScanAsync(configuration, cancellation.Token);
+    }
+
+    if (Is(command, "list"))
+    {
+        var runs = await repository.ListRunsAsync(cancellation.Token);
+        if (runs.Count == 0)
+        {
+            Console.WriteLine("No completed backup runs found.");
+            return 0;
+        }
+
+        Console.WriteLine("Run ID                                 Created (UTC)          Type          Status       Files");
+        foreach (var run in runs)
+        {
+            Console.WriteLine($"{run.RunId,-38} {run.CreatedUtc:yyyy-MM-dd HH:mm:ss}  {run.Kind,-12} {(run.IsComplete ? "Complete" : "Incomplete"),-12} {run.Files.Count,8:N0}");
+        }
+
+        return 0;
+    }
+
+    if (Is(command, "backup"))
+    {
+        var engine = new FullBackupEngine();
+        var manifest = await engine.CreateAsync(configuration, PrintProgress,
             cancellation.Token);
         Console.WriteLine();
-        PrintSummary(result);
+        Console.WriteLine($"Run: {manifest.RunId}");
+        Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
+        Console.WriteLine($"Verified: {manifest.Verified}");
+        Console.WriteLine($"Complete: {manifest.IsComplete}");
+        Console.WriteLine($"Repository: {repository.RootPath}");
+        PrintRunIssues(manifest.Issues);
+        return manifest.IsComplete ? 0 : 2;
+    }
+
+    if (Is(command, "restore"))
+    {
+        var restoreEngine = new RestoreEngine();
+        var selectedRun = await repository.ReadManifestAsync(args[2], cancellation.Token);
+        if (!selectedRun.IsComplete)
+        {
+            Console.WriteLine("Warning: this run is incomplete; some files were skipped during backup.");
+        }
+
+        var result = await restoreEngine.RestoreRunAsync(configuration, args[2], args[3], PrintProgress,
+            cancellation.Token);
+        Console.WriteLine();
+        Console.WriteLine($"Restored files: {result.FilesRestored:N0}");
+        Console.WriteLine($"Bytes restored: {result.BytesRestored:N0}");
+        Console.WriteLine($"Elapsed: {FormatElapsed(result.Elapsed)}");
+        Console.WriteLine($"Destination: {result.DestinationPath}");
+        return 0;
+    }
+}
+catch (OperationCanceledException)
+{
+    Console.WriteLine();
+    Console.WriteLine("Operation cancelled. Completed backup runs and existing restore files were left intact.");
+    return 130;
+}
+catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidOperationException)
+{
+    Console.Error.WriteLine($"Operation failed: {exception.Message}");
+    return 1;
+}
+
+return 1;
+
+static bool Is(string? value, string expected) =>
+    string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
+
+static bool IsExpectedIo(Exception exception) =>
+    exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
+
+static string FormatElapsed(TimeSpan elapsed) =>
+    $"{(long)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+
+static void PrintUsage()
+{
+    Console.WriteLine("HomeFileBackup — file backup prototype");
+    Console.WriteLine();
+    Console.WriteLine("Usage:");
+    Console.WriteLine("  HomeFileBackup.Cli config init <config-file> <repository-path> <source-folder> [source-folder ...]");
+    Console.WriteLine("  HomeFileBackup.Cli scan <folder> [folder ...] [--exclude <pattern> ...]");
+    Console.WriteLine("  HomeFileBackup.Cli scan-config <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli backup <config-file>     (Full backup only)");
+    Console.WriteLine("  HomeFileBackup.Cli list <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli restore <config-file> <run-id> <empty-destination>");
+}
+
+static void PrintProgress(BackupProgress progress)
+{
+    var phase = progress.Phase.ToString();
+    var fileProgress = progress.TotalFiles == 0
+        ? $"{progress.FilesProcessed:N0} files"
+        : $"{progress.FilesProcessed:N0}/{progress.TotalFiles:N0} files";
+    var byteProgress = progress.TotalBytes == 0
+        ? string.Empty
+        : $", {progress.BytesProcessed / (1024d * 1024d):N1}/{progress.TotalBytes / (1024d * 1024d):N1} MiB";
+    Console.Write($"\r{phase,-10} {FormatElapsed(progress.Elapsed)}  {fileProgress}{byteProgress}  {Path.GetFileName(progress.CurrentPath)}   ");
+}
+
+static async Task<int> RunConfiguredScanAsync(BackupConfiguration configuration, CancellationToken cancellationToken)
+{
+    var targets = configuration.Sources.Select(source => (source.Path, (IReadOnlyList<string>)source.ExcludePatterns));
+    return await RunScansAsync(targets, cancellationToken);
+}
+
+static async Task<int> RunDirectScanAsync(string[] arguments, CancellationToken cancellationToken)
+{
+    var roots = new List<string>();
+    var exclusions = new List<string>();
+    for (var index = 0; index < arguments.Length; index++)
+    {
+        if (Is(arguments[index], "--exclude"))
+        {
+            if (++index >= arguments.Length || string.IsNullOrWhiteSpace(arguments[index]))
+            {
+                Console.Error.WriteLine("--exclude requires a pattern.");
+                return 1;
+            }
+
+            exclusions.Add(arguments[index]);
+        }
+        else
+        {
+            roots.Add(arguments[index]);
+        }
+    }
+
+    if (roots.Count == 0)
+    {
+        Console.Error.WriteLine("Provide at least one folder to scan.");
+        return 1;
+    }
+
+    return await RunScansAsync(roots.Select(root => (root, (IReadOnlyList<string>)exclusions)), cancellationToken);
+}
+
+static async Task<int> RunScansAsync(
+    IEnumerable<(string Root, IReadOnlyList<string> Exclusions)> targets,
+    CancellationToken cancellationToken)
+{
+    var exitCode = 0;
+    var scanner = new SourceScanner();
+    foreach (var (root, exclusions) in targets)
+    {
+        Console.WriteLine($"Scanning: {root}");
+        var result = scanner.Scan(root, progress => PrintProgress(new BackupProgress(
+            BackupProgressPhase.Scanning, progress.CurrentPath, progress.FilesInspected, 0,
+            0, 0, progress.Elapsed)), cancellationToken, exclusions);
+        Console.WriteLine();
+        PrintScanSummary(result);
 
         if (result.Issues.Count > 0)
         {
@@ -83,21 +254,17 @@ try
             await SaveIssueReportAsync(result);
         }
     }
-}
-catch (OperationCanceledException)
-{
-    Console.WriteLine();
-    Console.WriteLine("Scan cancelled. No backup data was changed.");
-    return 130;
+
+    return exitCode;
 }
 
-return exitCode;
-
-static void PrintSummary(SourceScanResult result)
+static void PrintScanSummary(SourceScanResult result)
 {
     Console.WriteLine("Scan summary");
+    Console.WriteLine($"  Elapsed:                   {FormatElapsed(result.Elapsed)}");
     Console.WriteLine($"  Directories visited:      {result.DirectoriesVisited:N0}");
     Console.WriteLine($"  Files inspected:          {result.FilesInspected:N0}");
+    Console.WriteLine($"  Exclusion matches:        {result.ExclusionMatches:N0}");
     Console.WriteLine($"  OneDrive online-only:     {result.OnlineOnlyCount:N0}");
     Console.WriteLine($"  Not fully local:          {result.UnavailableCount:N0}");
     Console.WriteLine($"  Unreadable:               {result.UnreadableCount:N0}");
@@ -124,6 +291,20 @@ static void PrintSummary(SourceScanResult result)
     }
 }
 
+static void PrintRunIssues(IReadOnlyList<ScanIssue> issues)
+{
+    if (issues.Count == 0)
+    {
+        return;
+    }
+
+    Console.WriteLine($"Warnings/issues: {issues.Count:N0}");
+    foreach (var issue in issues.GroupBy(issue => issue.Kind).SelectMany(group => group.Take(3)))
+    {
+        Console.WriteLine($"  [{issue.Kind}] {issue.Path}: {issue.Message}");
+    }
+}
+
 static async Task SaveIssueReportAsync(SourceScanResult result)
 {
     try
@@ -134,8 +315,9 @@ static async Task SaveIssueReportAsync(SourceScanResult result)
         Directory.CreateDirectory(reportDirectory);
         var reportPath = Path.Combine(reportDirectory,
             $"scan-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.json");
-        var json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(reportPath, json);
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        options.Converters.Add(new JsonStringEnumConverter());
+        await File.WriteAllTextAsync(reportPath, JsonSerializer.Serialize(result, options));
         Console.WriteLine($"Full issue list: {reportPath}");
     }
     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

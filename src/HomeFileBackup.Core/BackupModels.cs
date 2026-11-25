@@ -6,6 +6,7 @@ namespace HomeFileBackup.Core;
 public sealed record SourceDefinition
 {
     public required string Id { get; init; }
+    public string? Name { get; init; }
     public required string Path { get; init; }
     public List<string> ExcludePatterns { get; init; } = [];
 }
@@ -25,6 +26,24 @@ public enum BackupKind
     Incremental
 }
 
+public enum BackupProgressPhase
+{
+    Scanning,
+    Copying,
+    Verifying,
+    Publishing,
+    Restoring
+}
+
+public sealed record BackupProgress(
+    BackupProgressPhase Phase,
+    string CurrentPath,
+    int FilesProcessed,
+    int TotalFiles,
+    long BytesProcessed,
+    long TotalBytes,
+    TimeSpan Elapsed);
+
 /// <summary>A complete point-in-time namespace; objects hold the file content.</summary>
 public sealed record BackupManifest
 {
@@ -33,10 +52,18 @@ public sealed record BackupManifest
     public required string MachineId { get; init; }
     public required BackupKind Kind { get; init; }
     public required DateTimeOffset CreatedUtc { get; init; }
-    public string? BaseFullRunId { get; init; }
-    public string? PreviousRunId { get; init; }
     public bool Verified { get; init; }
+    public bool IsComplete { get; init; }
+    public List<ManifestSource> Sources { get; init; } = [];
     public List<ManifestFile> Files { get; init; } = [];
+    public List<ScanIssue> Issues { get; init; } = [];
+}
+
+public sealed record ManifestSource
+{
+    public required string SourceId { get; init; }
+    public required string Name { get; init; }
+    public required string OriginalPath { get; init; }
 }
 
 public sealed record ManifestFile
@@ -113,8 +140,7 @@ public static class BackupConfigurationStore
             throw new InvalidDataException($"Unsupported configuration schema version: {configuration.SchemaVersion}.");
         }
 
-        if (string.IsNullOrWhiteSpace(configuration.MachineId) || configuration.MachineId is "." or ".." ||
-            configuration.MachineId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        if (!IsSafeSegment(configuration.MachineId))
         {
             throw new InvalidDataException("MachineId must be a non-empty directory-safe name.");
         }
@@ -130,11 +156,11 @@ public static class BackupConfigurationStore
             throw new InvalidDataException("At least one source root must be configured.");
         }
 
-        if (configuration.Sources.Any(source => string.IsNullOrWhiteSpace(source.Id) ||
+        if (configuration.Sources.Any(source => !IsSafeSegment(source.Id) ||
                                                  string.IsNullOrWhiteSpace(source.Path) ||
                                                  !Path.IsPathFullyQualified(source.Path)))
         {
-            throw new InvalidDataException("Each source needs an ID and an absolute path.");
+            throw new InvalidDataException("Each source needs a safe ID and an absolute path.");
         }
 
         if (configuration.Sources.Select(source => source.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() !=
@@ -143,4 +169,9 @@ public static class BackupConfigurationStore
             throw new InvalidDataException("Source IDs must be unique.");
         }
     }
+
+    internal static bool IsSafeSegment(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value is not "." and not ".." &&
+        value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+        value.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0;
 }

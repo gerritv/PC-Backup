@@ -112,3 +112,13 @@ User-reported current runtimes (exact dataset sizes and machine/network conditio
 - Full: more than 5 hours.
 
 Use these as comparison points when measuring the replacement on the same PCs and share; they are not performance promises. A run report should distinguish time spent scanning metadata, reading/hashing source content, writing/verifying repository objects, and waiting on the network. The engine should avoid reading and rewriting unchanged file contents when it can safely establish that content is unchanged, and should keep visible progress/cancellation available during long runs.
+
+## Implementation status — November 25, 2026
+
+- Implemented: versioned per-PC configuration, source scanning with elapsed/progress/cancellation, configurable name/path exclusions, and OneDrive availability reporting.
+- Implemented: Full backup to a per-machine repository using SHA-256-addressed objects and a completed-run manifest; newly written objects are read back and verified before publication.
+- Implemented: whole-run restore to an empty destination, with path containment checks, source/repository overlap guards, and per-file length/hash verification.
+- Verified in a small local scratch-folder roundtrip: one Full run stored two files and both restored file hashes matched. The updated solution builds with .NET 10.
+- Not yet validated on the Windows network share, DriveBender, or the actual OneDrive dataset. Differential/Incremental runs, retention, scheduling, and selective restore remain unimplemented; this prototype is not yet ready to replace Reflect for daily backups.
+
+Next critical milestone: add Differential and Incremental snapshots that reuse unchanged content safely, then exercise the workflow on the actual share and perform a restore drill before relying on it.

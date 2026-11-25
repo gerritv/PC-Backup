@@ -11,11 +11,19 @@ public enum ScanIssueKind
     OnlineOnlyOrVirtual,
     NotFullyAvailableLocally,
     Unreadable,
+    ChangedDuringRead,
     ReparsePointSkipped,
     EnumerationError
 }
 
 public sealed record ScanIssue(string Path, ScanIssueKind Kind, string Message);
+
+public sealed record ScannedFile(
+    string FullPath,
+    string RelativePath,
+    long Length,
+    DateTimeOffset LastWriteTimeUtc,
+    FileAttributes Attributes);
 
 public sealed record SourceScanResult(
     string Root,
@@ -23,6 +31,7 @@ public sealed record SourceScanResult(
     int DirectoriesVisited,
     int ExclusionMatches,
     TimeSpan Elapsed,
+    IReadOnlyList<ScannedFile> LocalFiles,
     IReadOnlyList<ScanIssue> Issues)
 {
     public int OnlineOnlyCount => Issues.Count(issue => issue.Kind == ScanIssueKind.OnlineOnlyOrVirtual);

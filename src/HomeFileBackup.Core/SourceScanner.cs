@@ -9,8 +9,6 @@ namespace HomeFileBackup.Core;
 /// </summary>
 public sealed class SourceScanner
 {
-    // Cloud Files attributes from WinNT.h. They are not all represented by named
-    // values in System.IO.FileAttributes, so inspect their bit values directly.
     private const int FileAttributeRecallOnOpen = 0x00040000;
     private const int FileAttributeRecallOnDataAccess = 0x00400000;
     private const int ProgressFileInterval = 1_000;
@@ -20,7 +18,8 @@ public sealed class SourceScanner
         string root,
         Action<ScanProgress>? reportProgress = null,
         CancellationToken cancellationToken = default,
-        IEnumerable<string>? excludePatterns = null)
+        IEnumerable<string>? excludePatterns = null,
+        bool probeReadAccess = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
 
@@ -28,6 +27,7 @@ public sealed class SourceScanner
         var patterns = (excludePatterns ?? []).Select(NormalizePattern)
             .Where(pattern => pattern.Length > 0).ToArray();
         var issues = new List<ScanIssue>();
+        var localFiles = new List<ScannedFile>();
         var pendingDirectories = new Stack<string>();
         pendingDirectories.Push(fullRoot);
         var files = 0;
@@ -106,8 +106,17 @@ public sealed class SourceScanner
 
                     try
                     {
-                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-                            FileShare.ReadWrite | FileShare.Delete, bufferSize: 1, FileOptions.None);
+                        var info = new FileInfo(path);
+                        info.Refresh();
+                        var length = info.Length;
+                        var lastWriteTimeUtc = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+                        if (probeReadAccess)
+                        {
+                            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete, bufferSize: 1, FileOptions.None);
+                        }
+
+                        localFiles.Add(new ScannedFile(path, relativePath, length, lastWriteTimeUtc, attributes));
                     }
                     catch (Exception exception) when (IsFileSystemException(exception))
                     {
@@ -122,12 +131,10 @@ public sealed class SourceScanner
         }
 
         stopwatch.Stop();
-        return new SourceScanResult(fullRoot, files, directories, exclusions, stopwatch.Elapsed, issues);
+        return new SourceScanResult(fullRoot, files, directories, exclusions, stopwatch.Elapsed, localFiles, issues);
     }
 
-    private static string NormalizePattern(string pattern) =>
-        pattern.Trim().Replace('\\', '/').Trim('/');
-
+    private static string NormalizePattern(string pattern) => pattern.Trim().Replace('\\', '/').Trim('/');
     private static string NormalizeRelativePath(string path) => path.Replace('\\', '/');
 
     private static bool IsExcluded(string relativePath, IReadOnlyList<string> patterns)

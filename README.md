@@ -1,40 +1,50 @@
 # Home File Backup
 
-Initial .NET 10 solution for a Windows file backup and restore tool.
+A C#/.NET 10 Windows file backup prototype, developed in VS Code with the .NET CLI. See [BACKUP-TOOL-DESIGN.md](BACKUP-TOOL-DESIGN.md) for requirements, the December 20 target, and current scope.
 
-## Projects
-
-- `src/HomeFileBackup.Core` — backup domain and engine library.
-- `src/HomeFileBackup.Cli` — command-line entry point for diagnostics and scheduled runs.
-
-The backup and restore requirements and staged design are in [BACKUP-TOOL-DESIGN.md](BACKUP-TOOL-DESIGN.md).
-
-## Build in VS Code
-
-Open this folder in VS Code, then run the **build app** task or use:
+## Build
 
 ```powershell
 dotnet build src/HomeFileBackup.Cli/HomeFileBackup.Cli.csproj
 ```
 
-## Current command
-
-The first CLI feature inventories one or more selected folders without backing up data:
-
-```powershell
-dotnet run --project src/HomeFileBackup.Cli -- scan "$env:USERPROFILE\OneDrive"
-```
-
-It reports inaccessible files and cloud placeholders that Windows marks as online-only or not fully present locally. Directory reparse points are reported and skipped to avoid traversing outside the selected tree. Exit code `2` means the scan found at least one issue.
-
-The scan displays progress every 1,000 files or 50 folders and can be cancelled with Ctrl+C. The core scanner exposes progress and cancellation through its API so a future UI can connect those updates to a progress bar.
-
-## Create a starter configuration
+## Configure
 
 ```powershell
 dotnet run --project src/HomeFileBackup.Cli -- config init "$env:USERPROFILE\PC-Backup\backup.config.json" "\\server\share\PC-Backup" "$env:USERPROFILE\Documents" "$env:USERPROFILE\OneDrive"
 ```
 
-This writes a versioned JSON configuration for the current PC and selected roots. The repository path is stored but not contacted yet. Add exclusions by editing the source entries' `ExcludePatterns` arrays; the scan command currently accepts folders directly and does not yet apply the saved configuration.
+The configuration has a separate repository subfolder for this PC. Edit each source's `ExcludePatterns` array before scanning or backing up. A bare name matches that file or directory name anywhere in the tree; useful examples include `node_modules`, `.git`, `bin`, and `obj`.
 
-Scan output shows counts first and only the first three example paths per issue category. When there are issues, the complete list is saved as JSON under `%LOCALAPPDATA%\HomeFileBackup\Reports` so large trees do not flood the terminal.
+## Scan
+
+```powershell
+dotnet run --project src/HomeFileBackup.Cli -- scan-config "$env:USERPROFILE\PC-Backup\backup.config.json"
+```
+
+The scan reports elapsed time and progress, detects inaccessible files and OneDrive placeholders, skips directory reparse points, and supports Ctrl+C. It shows issue counts first and only three sample paths per category. The complete issue list is saved to `%LOCALAPPDATA%\HomeFileBackup\Reports`.
+
+For a one-off scan, pass roots directly and exclusions explicitly:
+
+```powershell
+dotnet run --project src/HomeFileBackup.Cli -- scan "$env:USERPROFILE\OneDrive" --exclude node_modules --exclude .git
+```
+
+## Full backup and restore prototype
+
+```powershell
+dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backup\backup.config.json"
+dotnet run --project src/HomeFileBackup.Cli -- list "$env:USERPROFILE\PC-Backup\backup.config.json"
+```
+
+Restore every file from a run to a new, empty destination. Files are organized under one subfolder per configured source ID. Replace `RUN_ID_FROM_LIST` with the ID shown by the `list` command.
+
+```powershell
+dotnet run --project src/HomeFileBackup.Cli -- restore "$env:USERPROFILE\PC-Backup\backup.config.json" RUN_ID_FROM_LIST "$env:USERPROFILE\PC-Backup\Restore-Review"
+```
+
+The prototype stores file data as SHA-256-addressed objects, verifies newly written objects, and publishes a run manifest only after the run finishes. Restores verify each file's length and hash and refuse to overwrite an existing non-empty destination. The repository cannot overlap a configured source root.
+
+## Current limitations
+
+Only Full backups and whole-run restores are implemented. Differential/Incremental runs, retention, VSS snapshots, file-by-file restore selection, scheduled execution, and an installer are still to come. Current verification covered a small scratch-folder backup/restore roundtrip; the network share and real OneDrive trees have not yet been exercised by the backup engine.
