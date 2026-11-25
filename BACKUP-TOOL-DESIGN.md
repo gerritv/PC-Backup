@@ -1,0 +1,114 @@
+# Windows File Backup Tool — Initial Design
+
+## Goal
+
+Build a .NET desktop backup and restore tool for two Windows 11 PCs. Each PC runs its own instance and writes to its own folder on a Windows Server 2012 R2 share backed by DriveBender. The tool protects selected file trees, including OneDrive content, and supports restoring a chosen point in time to a different location.
+
+This is a file recovery tool, not a bare-metal or blank-disk recovery product.
+
+## Confirmed requirements
+
+- Prefer C# and modern .NET.
+- Target .NET 10 LTS (SDK 10.0.404 is installed in the development environment).
+- Develop and build in VS Code using the .NET CLI; do not assume Visual Studio is installed.
+- Select source roots, including paths such as `%USERPROFILE%\AppData` and OneDrive, plus explicitly selected exceptions.
+- Back up OneDrive files and clearly report files that are online-only or unavailable locally.
+- Initial version may report locked/inaccessible files; VSS support is desirable for a later stage.
+- Support Full, Differential, and Incremental backups.
+- Starting schedule: Full monthly, Differential Mondays, Incremental daily. Make schedule configurable.
+- Maintain per-PC backup sets in a separate destination folder per PC.
+- Restore files from a selected backup date to a chosen alternate location by default; preserve metadata where feasible and offer a deliberate in-place restore option.
+- Verify newly written backup data initially. Add later checksum-based data-store scrubbing to detect damage over time.
+- Retain two full backup sets; purge old sets before a run according to configurable free-space policy. Exact cleanup timing and safety behavior remain open pending review of the Reflect manual.
+- Existing `.mrimgx` files remain readable with Macrium Reflect. Reading those files from this tool would be useful, but is not required.
+- Writing Reflect-compatible `.mrimgx` files is not a requirement; the format is proprietary and no writing example is known.
+
+## Format boundary
+
+Do not name the new format `.mrimgx` or imply Reflect compatibility. Use an explicitly owned format and versioned manifest. Keep a future reader/importer for Reflect backups as a separate research item. File/folder backups and disk images are distinct in Reflect; the user's goal is file-level recovery.
+
+## Proposed initial architecture
+
+Start as a single-user Windows desktop application with a small core library and a command-line runner for scheduling and diagnostics. Keep backup logic independent of the UI. Keep the solution and build workflow VS Code friendly (`dotnet` CLI, workspace tasks and launch configuration as useful).
+
+- **Configuration:** source roots, excludes, destination UNC path, schedule, retention and free-space threshold.
+- **Scanner:** enumerate files; identify reparse points, online-only cloud placeholders, locked/inaccessible files, and other skipped items; produce a run report.
+- **Snapshot provider:** stage one uses ordinary filesystem reads and reports files that could not be read. A later VSS provider can supply a consistent snapshot to the same scanner/reader pipeline.
+- **Backup engine:** create Full, Differential, and Incremental restore points using a versioned manifest and immutable data objects. Do not mutate a completed restore point.
+- **Repository:** per-PC directory on the share, with atomic publication of completed runs, integrity metadata, and a clear backup-set catalog.
+- **Restore engine:** select a restore point, preview selected files, and copy to an alternate destination by default.
+- **Verification:** verify each run after writing; later scrub stored objects against recorded cryptographic checksums.
+- **Retention manager:** treat the full and its dependent differentials/incrementals as one set. Implement the exact deletion sequence only after the user confirms desired behavior from Reflect documentation. Always record cleanup decisions and outcomes.
+
+## Data model direction
+
+Each run should have a unique ID, machine ID, timestamp, backup type, parent/base run IDs, source selection/configuration version, completion state, and a manifest of paths, sizes, timestamps, attributes, and content hashes. Incremental runs depend on their preceding restore point; differential runs depend on their base Full. A Full set is the retention and deletion unit. The manifest must make dependencies explicit so the app never removes a required base while retaining its children.
+
+The first implementation should favor a simple, documented container/repository format that can be independently verified and restored. Compression, deduplication, encryption, and VSS can be layered behind stable interfaces rather than blocking the first usable release.
+
+## Delivery stages
+
+1. **Requirements and repository skeleton:** settle path selection, exclusions, scheduling, cleanup policy, and app shape; create a .NET solution and versioned configuration/manifest types. The current starter includes a CLI source scanner for local availability and unreadable-file reporting.
+2. **Safe full backup and restore:** full backup, run report (including OneDrive online-only and locked files), verification, browse/preview, restore elsewhere.
+3. **Backup chains:** incremental and differential runs, chain validation, and recovery-point catalog.
+4. **Scheduling and retention:** per-PC scheduling, free-space handling, retention, and resilient cleanup based on the manual review.
+5. **VSS and integrity scrubbing:** snapshot-based reads and scheduled checksum scrubs.
+6. **Reflect interoperability research:** investigate reading `.mrimgx` only if it remains valuable; keep independent of the native format.
+
+## Open decisions for implementation
+
+- Windows UI: WPF or WinUI; select after choosing the target .NET version and checking the VS Code workflow.
+- Scope of `%USERPROFILE%\AppData`: all subfolders or selected Local/Roaming/LocalLow roots, and default exclusions for caches/temp data.
+- Whether to back up NTFS ACLs, alternate data streams, hard links, and junction targets; initial release should avoid following directory junctions by default to prevent loops or unexpected scope expansion.
+- Backup storage layout and chunking granularity; choose after sizing typical datasets and deciding whether deduplication is worth the added complexity.
+- Encryption/key recovery requirements for data on the network share.
+- Exact retention/free-space cleanup sequencing after the Reflect manual review.
+- How long a scan/backup may retry a file that is changing or locked.
+
+## Initial acceptance criteria
+
+- A Full run can be completed to a UNC destination and listed in a catalog.
+- The report identifies skipped or incomplete files and names the affected paths, including online-only OneDrive placeholders when detectable.
+- A user can preview and restore selected files from a chosen point in time to a different directory.
+- A post-write verification failure prevents the run from being marked successful.
+- A later Differential or Incremental restore point can be reconstructed with its base and dependencies validated.
+- Retention never leaves a catalog entry whose required data has already been deleted.
+
+## Delivery target: December 20, 2026
+
+The goal is a dependable file-backup app ready for real use by December 20, four days before the current Reflect X renewal. The target is a practical first release using the app's own documented format. It will not attempt to write `.mrimgx` files; existing Reflect backups can still be restored with Reflect during the transition.
+
+### Ready-to-use criteria
+
+- Configure selected source roots and exclusions and a per-PC UNC repository.
+- Create a complete Full restore point, verify all written content, and report online-only, inaccessible, and changing/locked files clearly.
+- Restore selected files from a chosen point in time to a different location by default.
+- Support Differential and Incremental restore points without requiring every run to rewrite every file's data.
+- Keep restore points recoverable through interrupted runs and retention cleanup; never publish a run as successful before verification completes.
+- Provide a clear run history, cancellation, logs, and a tested recovery procedure. VSS can follow after the non-VSS path is dependable.
+
+### Checkpoints
+
+- **Nov 24–29:** settle the native repository/manifest format, configuration model, machine-specific repository layout, and CLI commands.
+- **Nov 30–Dec 6:** implement and exercise a Full backup, verification, and restore-to-another-location workflow.
+- **Dec 7–13:** implement Differential and Incremental restore points, change detection, and chain/repository validation.
+- **Dec 14–17:** add retention/free-space policy, run history/reporting, interruption handling, and scheduled execution.
+- **Dec 18–20:** run restore drills against representative data on both PCs, fix data-loss risks, and prepare installation/use instructions. Treat a completed restore drill as the release gate.
+
+The CLI is the delivery path if a polished GUI would put the backup/restore safety gate at risk. A minimal GUI can be added once the same tested core workflow is usable.
+
+### Immediate implementation order
+
+1. Define versioned configuration and complete-snapshot manifest types.
+2. Store file contents as immutable SHA-256-addressed objects on the share and publish a run manifest only after verification; each run manifest describes a complete point-in-time tree, while Full/Differential/Incremental describes how it was produced.
+3. Implement Full backup and restore to an alternate location, then verify before adding schedule automation or retention deletion.
+
+## Existing Reflect runtime baseline
+
+User-reported current runtimes (exact dataset sizes and machine/network conditions not yet recorded):
+
+- Incremental: about 15 minutes.
+- Differential: about 1 hour 40 minutes.
+- Full: more than 5 hours.
+
+Use these as comparison points when measuring the replacement on the same PCs and share; they are not performance promises. A run report should distinguish time spent scanning metadata, reading/hashing source content, writing/verifying repository objects, and waiting on the network. The engine should avoid reading and rewriting unchanged file contents when it can safely establish that content is unchanged, and should keep visible progress/cancellation available during long runs.

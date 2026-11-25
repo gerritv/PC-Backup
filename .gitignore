@@ -1,0 +1,7 @@
+**/bin/
+**/obj/
+.vs/
+.vscode/.browse.VC.db*
+.vscode/ipch/
+.dotnet-cli-home/
+
