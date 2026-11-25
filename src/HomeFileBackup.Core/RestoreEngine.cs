@@ -24,6 +24,7 @@ public sealed class RestoreEngine
 
         var repository = new BackupRepository(configuration);
         var manifest = await repository.ReadManifestAsync(runId, cancellationToken);
+        await repository.ValidateChainAsync(manifest, cancellationToken);
         if (!manifest.Verified)
         {
             throw new InvalidDataException("This run has not been verified and cannot be restored.");

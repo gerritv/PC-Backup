@@ -29,6 +29,7 @@ public enum BackupKind
 public enum BackupProgressPhase
 {
     Scanning,
+    Hashing,
     Copying,
     Verifying,
     Publishing,
@@ -51,6 +52,8 @@ public sealed record BackupManifest
     public required string RunId { get; init; }
     public required string MachineId { get; init; }
     public required BackupKind Kind { get; init; }
+    public string? ParentRunId { get; init; }
+    public string? BaseRunId { get; init; }
     public required DateTimeOffset CreatedUtc { get; init; }
     public bool Verified { get; init; }
     public bool IsComplete { get; init; }

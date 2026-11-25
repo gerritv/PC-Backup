@@ -30,10 +30,12 @@ For a one-off scan, pass roots directly and exclusions explicitly:
 dotnet run --project src/HomeFileBackup.Cli -- scan "$env:USERPROFILE\OneDrive" --exclude node_modules --exclude .git
 ```
 
-## Full backup and restore prototype
+## Full, Differential, and Incremental backups
 
 ```powershell
-dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backup\backup.config.json"
+dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backup\backup.config.json" Full
+dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backup\backup.config.json" Differential
+dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backup\backup.config.json" Incremental
 dotnet run --project src/HomeFileBackup.Cli -- list "$env:USERPROFILE\PC-Backup\backup.config.json"
 ```
 
@@ -43,8 +45,8 @@ Restore every file from a run to a new, empty destination. Files are organized u
 dotnet run --project src/HomeFileBackup.Cli -- restore "$env:USERPROFILE\PC-Backup\backup.config.json" RUN_ID_FROM_LIST "$env:USERPROFILE\PC-Backup\Restore-Review"
 ```
 
-The prototype stores file data as SHA-256-addressed objects, verifies newly written objects, and publishes a run manifest only after the run finishes. Restores verify each file's length and hash and refuse to overwrite an existing non-empty destination. The repository cannot overlap a configured source root.
+Each run manifest describes the complete tree at that point, so restore selects a single run. Differential runs record the most recent verified Full as their base and parent. Incremental runs record that Full and the preceding complete run as parent. Every file is hashed on read; content with an already stored SHA-256 reuses its immutable object. Existing objects are verified before reuse, and newly written objects are read back and checked. Restores validate chain links, then verify each file's length and hash, and refuse to overwrite an existing non-empty destination. The repository cannot overlap a configured source root.
 
 ## Current limitations
 
-Only Full backups and whole-run restores are implemented. Differential/Incremental runs, retention, VSS snapshots, file-by-file restore selection, scheduled execution, and an installer are still to come. Current verification covered a small scratch-folder backup/restore roundtrip; the network share and real OneDrive trees have not yet been exercised by the backup engine.
+Retention, VSS snapshots, file-by-file restore selection, scheduled execution, and an installer are still to come. On 2026-11-25, Full, Differential, and Incremental runs were exercised against `\\circularstore\Users\gerrit\PC-BackupTesting` (Windows Server 2012 R2 / DriveBender), using `OneDrive\Documents\My Projects` as the source (17,544 files, about 7.31 GiB; `node_modules`, `.git`, `bin`, and `obj` excluded). Each run completed and verified. A restore of the Incremental point reconstructed all 17,544 files, and the edited restore-drill file's SHA-256 matched the source. During the drill, only a few files changed between runs because backup implementation files were also being developed inside the selected My Projects tree; the drill file itself changed in each run, including a trailing-whitespace-only Incremental edit. A separate USB smoke test on the empty 2 TB `E:` drive also completed Full, Differential, and Incremental runs; restoring its three-file Incremental point reproduced all source hashes. The test repository remains at `E:\PC-Backup-USB-Repository-Test\GV-DT-USB-DRILL`. These checks validate basic repository and restore paths, but do not establish unattended reliability, power-loss recovery, retention safety, or behavior during disconnects. Keep a separate backup until those cases are exercised.

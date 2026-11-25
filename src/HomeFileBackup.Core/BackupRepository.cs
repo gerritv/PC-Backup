@@ -78,6 +78,52 @@ public sealed class BackupRepository
         return manifests.OrderByDescending(manifest => manifest.CreatedUtc).ToArray();
     }
 
+    public async Task ValidateChainAsync(BackupManifest manifest, CancellationToken cancellationToken = default)
+    {
+        if (manifest.Kind == BackupKind.Full)
+        {
+            if (manifest.ParentRunId is not null || manifest.BaseRunId is not null)
+                throw new InvalidDataException("Full run must not reference a parent or base run.");
+            return;
+        }
+
+        if (manifest.BaseRunId is null || manifest.ParentRunId is null ||
+            !BackupConfigurationStore.IsSafeSegment(manifest.BaseRunId) ||
+            !BackupConfigurationStore.IsSafeSegment(manifest.ParentRunId))
+            throw new InvalidDataException("Differential or Incremental run has missing or invalid chain links.");
+
+        var baseRun = await ReadManifestAsync(manifest.BaseRunId, cancellationToken);
+        if (baseRun.Kind != BackupKind.Full || !baseRun.Verified || !baseRun.IsComplete)
+            throw new InvalidDataException("Backup chain references a Full run that is not verified and complete.");
+
+        if (manifest.Kind == BackupKind.Differential)
+        {
+            if (manifest.ParentRunId != manifest.BaseRunId)
+                throw new InvalidDataException("Differential parent must be its Full base.");
+            return;
+        }
+
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var current = manifest;
+        while (current.RunId != manifest.BaseRunId)
+        {
+            if (!visited.Add(current.RunId) || current.ParentRunId is null)
+                throw new InvalidDataException("Incremental backup chain is cyclic or does not reach its Full base.");
+            current = await ReadManifestAsync(current.ParentRunId, cancellationToken);
+            if (!current.Verified || !current.IsComplete)
+                throw new InvalidDataException("Incremental backup chain contains an incomplete run.");
+            if (current.RunId == manifest.BaseRunId)
+            {
+                if (current.Kind != BackupKind.Full)
+                    throw new InvalidDataException("Incremental backup chain base is not a Full run.");
+            }
+            else if (current.BaseRunId != manifest.BaseRunId)
+            {
+                throw new InvalidDataException("Incremental backup chain contains an incomplete run or a different base.");
+            }
+        }
+    }
+
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,

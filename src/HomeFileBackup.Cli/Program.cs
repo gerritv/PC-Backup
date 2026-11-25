@@ -67,7 +67,8 @@ if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup"
 }
 
 if (Is(command, "scan-config") && args.Length != 2 ||
-    (Is(command, "backup") || Is(command, "list")) && args.Length != 2 ||
+    Is(command, "backup") && (args.Length < 2 || args.Length > 3) ||
+    Is(command, "list") && args.Length != 2 ||
     Is(command, "restore") && args.Length != 4)
 {
     PrintUsage();
@@ -116,9 +117,16 @@ try
 
     if (Is(command, "backup"))
     {
+        var kind = args.Length == 3 && Enum.TryParse<BackupKind>(args[2], true, out var parsedKind)
+            ? parsedKind
+            : args.Length == 2 ? BackupKind.Full : (BackupKind?)null;
+        if (kind is null)
+        {
+            Console.Error.WriteLine("Backup type must be Full, Differential, or Incremental.");
+            return 1;
+        }
         var engine = new FullBackupEngine();
-        var manifest = await engine.CreateAsync(configuration, PrintProgress,
-            cancellation.Token);
+        var manifest = await engine.CreateAsync(configuration, kind.Value, PrintProgress, cancellation.Token);
         Console.WriteLine();
         Console.WriteLine($"Run: {manifest.RunId}");
         Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
@@ -154,7 +162,7 @@ catch (OperationCanceledException)
     Console.WriteLine("Operation cancelled. Completed backup runs and existing restore files were left intact.");
     return 130;
 }
-catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidOperationException)
+catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidDataException or InvalidOperationException)
 {
     Console.Error.WriteLine($"Operation failed: {exception.Message}");
     return 1;
@@ -179,7 +187,7 @@ static void PrintUsage()
     Console.WriteLine("  HomeFileBackup.Cli config init <config-file> <repository-path> <source-folder> [source-folder ...]");
     Console.WriteLine("  HomeFileBackup.Cli scan <folder> [folder ...] [--exclude <pattern> ...]");
     Console.WriteLine("  HomeFileBackup.Cli scan-config <config-file>");
-    Console.WriteLine("  HomeFileBackup.Cli backup <config-file>     (Full backup only)");
+    Console.WriteLine("  HomeFileBackup.Cli backup <config-file> [Full|Differential|Incremental]");
     Console.WriteLine("  HomeFileBackup.Cli list <config-file>");
     Console.WriteLine("  HomeFileBackup.Cli restore <config-file> <run-id> <empty-destination>");
 }

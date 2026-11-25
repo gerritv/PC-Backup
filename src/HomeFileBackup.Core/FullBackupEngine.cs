@@ -9,11 +9,40 @@ public sealed class FullBackupEngine
 
     public async Task<BackupManifest> CreateAsync(
         BackupConfiguration configuration,
+        BackupKind kind = BackupKind.Full,
         Action<BackupProgress>? reportProgress = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(configuration);
+        if (!Enum.IsDefined(kind))
+            throw new ArgumentOutOfRangeException(nameof(kind));
         var repository = new BackupRepository(configuration);
+        string? parentRunId = null;
+        string? baseRunId = null;
+        if (kind != BackupKind.Full)
+        {
+            var runs = await repository.ListRunsAsync(cancellationToken);
+            var latestFull = runs.FirstOrDefault(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete);
+            if (latestFull is null)
+            {
+                throw new InvalidOperationException("A verified, complete Full run is required before Differential or Incremental backups.");
+            }
+
+            baseRunId = latestFull.RunId;
+            if (kind == BackupKind.Differential)
+            {
+                parentRunId = baseRunId;
+            }
+            else
+            {
+                var latest = runs.FirstOrDefault(run => run.Verified && run.IsComplete);
+                if (latest is null || !IsInChain(latest, baseRunId, runs))
+                {
+                    throw new InvalidOperationException("The latest complete run is not part of the current Full backup chain; create a new Full backup first.");
+                }
+                parentRunId = latest.RunId;
+            }
+        }
         foreach (var source in configuration.Sources)
         {
             if (PathsOverlap(repository.RootPath, source.Path))
@@ -65,11 +94,12 @@ public sealed class FullBackupEngine
             long bytesProcessed = 0;
             var filesProcessed = 0;
             var manifestFiles = new List<ManifestFile>(scannedFiles.Count);
+            var verifiedObjects = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var (source, file) in scannedFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Copying, file.FullPath,
+                reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Hashing, file.FullPath,
                     filesProcessed, scannedFiles.Count, bytesProcessed, totalBytes, elapsed.Elapsed));
 
                 string? temporaryObjectPath = null;
@@ -79,50 +109,32 @@ public sealed class FullBackupEngine
                     before.Refresh();
                     var expectedLength = before.Length;
                     var expectedWriteTime = before.LastWriteTimeUtc;
-                    temporaryObjectPath = Path.Combine(stagingRunPath, $"object-{Guid.NewGuid():N}.tmp");
                     string hash;
-                    long copiedLength;
-
-                    try
+                    long sourceLength;
+                    using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
                     {
                         await using var input = new FileStream(file.FullPath, FileMode.Open, FileAccess.Read,
                             FileShare.ReadWrite | FileShare.Delete, BufferSize,
                             FileOptions.Asynchronous | FileOptions.SequentialScan);
-                        await using var output = new FileStream(temporaryObjectPath, FileMode.CreateNew, FileAccess.Write,
-                            FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough);
-                        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                         var buffer = new byte[BufferSize];
-                        copiedLength = 0;
+                        sourceLength = 0;
                         int read;
                         while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
                         {
-                            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                             hasher.AppendData(buffer, 0, read);
-                            copiedLength += read;
+                            sourceLength += read;
                             bytesProcessed += read;
                         }
-
-                        await output.FlushAsync(cancellationToken);
                         hash = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
                     }
-                    catch
-                    {
-                        if (File.Exists(temporaryObjectPath))
-                        {
-                            File.Delete(temporaryObjectPath);
-                        }
 
-                        throw;
-                    }
-
-                    var after = new FileInfo(file.FullPath);
-                    after.Refresh();
-                    if (copiedLength != expectedLength || after.Length != expectedLength ||
-                        after.LastWriteTimeUtc != expectedWriteTime)
+                    var afterHash = new FileInfo(file.FullPath);
+                    afterHash.Refresh();
+                    if (sourceLength != expectedLength || afterHash.Length != expectedLength ||
+                        afterHash.LastWriteTimeUtc != expectedWriteTime)
                     {
-                        File.Delete(temporaryObjectPath);
                         issues.Add(new ScanIssue(file.FullPath, ScanIssueKind.ChangedDuringRead,
-                            "File size or write time changed while it was being copied; it was omitted from this run."));
+                            "File size or write time changed while its content was being hashed; it was omitted from this run."));
                         continue;
                     }
 
@@ -130,11 +142,56 @@ public sealed class FullBackupEngine
                     Directory.CreateDirectory(Path.GetDirectoryName(objectPath)!);
                     if (File.Exists(objectPath))
                     {
-                        File.Delete(temporaryObjectPath);
+                        if (verifiedObjects.Add(hash))
+                        {
+                            var existingHash = await HashFileAsync(objectPath, cancellationToken);
+                            if (!string.Equals(existingHash, hash, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException($"Existing content object is corrupt and was not replaced: {objectPath}");
+                            }
+                        }
                     }
                     else
                     {
+                        temporaryObjectPath = Path.Combine(stagingRunPath, $"object-{Guid.NewGuid():N}.tmp");
+                        reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Copying, file.FullPath,
+                            filesProcessed, scannedFiles.Count, bytesProcessed, totalBytes, elapsed.Elapsed));
+                        string copiedHash;
+                        long copiedLength;
+                        using (var copyHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                        {
+                            await using var input = new FileStream(file.FullPath, FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete, BufferSize,
+                                FileOptions.Asynchronous | FileOptions.SequentialScan);
+                            await using var output = new FileStream(temporaryObjectPath, FileMode.CreateNew, FileAccess.Write,
+                                FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough);
+                            var buffer = new byte[BufferSize];
+                            copiedLength = 0;
+                            int read;
+                            while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+                            {
+                                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                                copyHasher.AppendData(buffer, 0, read);
+                                copiedLength += read;
+                            }
+                            await output.FlushAsync(cancellationToken);
+                            copiedHash = Convert.ToHexString(copyHasher.GetHashAndReset()).ToLowerInvariant();
+                        }
+
+                        var afterCopy = new FileInfo(file.FullPath);
+                        afterCopy.Refresh();
+                        if (copiedLength != sourceLength || !string.Equals(copiedHash, hash, StringComparison.Ordinal) ||
+                            afterCopy.Length != expectedLength || afterCopy.LastWriteTimeUtc != expectedWriteTime)
+                        {
+                            File.Delete(temporaryObjectPath);
+                            temporaryObjectPath = null;
+                            issues.Add(new ScanIssue(file.FullPath, ScanIssueKind.ChangedDuringRead,
+                                "File content changed between hashing and object storage; it was omitted from this run."));
+                            continue;
+                        }
+
                         File.Move(temporaryObjectPath, objectPath);
+                        temporaryObjectPath = null;
                         reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Verifying, file.FullPath,
                             filesProcessed, scannedFiles.Count, bytesProcessed, totalBytes, elapsed.Elapsed));
                         var storedHash = await HashFileAsync(objectPath, cancellationToken);
@@ -145,14 +202,15 @@ public sealed class FullBackupEngine
                                 "Stored object did not match its SHA-256 after writing; it was omitted from this run."));
                             continue;
                         }
+                        verifiedObjects.Add(hash);
                     }
 
                     manifestFiles.Add(new ManifestFile
                     {
                         SourceId = source.Id,
                         RelativePath = file.RelativePath,
-                        Length = copiedLength,
-                        LastWriteTimeUtc = new DateTimeOffset(after.LastWriteTimeUtc, TimeSpan.Zero),
+                        Length = sourceLength,
+                        LastWriteTimeUtc = new DateTimeOffset(afterHash.LastWriteTimeUtc, TimeSpan.Zero),
                         Attributes = file.Attributes,
                         Sha256 = hash,
                         ObjectPath = Path.GetRelativePath(repository.RootPath, objectPath).Replace('\\', '/')
@@ -181,7 +239,9 @@ public sealed class FullBackupEngine
             {
                 RunId = runId,
                 MachineId = configuration.MachineId,
-                Kind = BackupKind.Full,
+                Kind = kind,
+                ParentRunId = parentRunId,
+                BaseRunId = baseRunId,
                 CreatedUtc = DateTimeOffset.UtcNow,
                 Verified = true,
                 IsComplete = issues.All(issue => issue.Kind == ScanIssueKind.ReparsePointSkipped),
@@ -208,6 +268,20 @@ public sealed class FullBackupEngine
             // Leave the staging directory for diagnosis/recovery. It is never listed as a completed run.
             throw;
         }
+    }
+
+    private static bool IsInChain(BackupManifest run, string baseRunId, IReadOnlyList<BackupManifest> runs)
+    {
+        var byId = runs.ToDictionary(item => item.RunId, StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var current = run;
+        while (seen.Add(current.RunId))
+        {
+            if (current.RunId == baseRunId) return true;
+            if (current.ParentRunId is null || !byId.TryGetValue(current.ParentRunId, out var parent)) return false;
+            current = parent;
+        }
+        return false;
     }
 
     private static bool PathsOverlap(string firstPath, string secondPath)
