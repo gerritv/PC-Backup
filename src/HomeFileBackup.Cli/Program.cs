@@ -60,7 +60,7 @@ if (command is null)
 }
 
 if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup") &&
-    !Is(command, "list") && !Is(command, "restore"))
+    !Is(command, "list") && !Is(command, "restore") && !Is(command, "verify") && !Is(command, "recover"))
 {
     PrintUsage();
     return 0;
@@ -69,7 +69,8 @@ if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup"
 if (Is(command, "scan-config") && args.Length != 2 ||
     Is(command, "backup") && (args.Length < 2 || args.Length > 3) ||
     Is(command, "list") && args.Length != 2 ||
-    Is(command, "restore") && args.Length != 4)
+    Is(command, "restore") && args.Length != 4 ||
+    (Is(command, "verify") || Is(command, "recover")) && args.Length != 2)
 {
     PrintUsage();
     return 1;
@@ -113,6 +114,37 @@ try
         }
 
         return 0;
+    }
+
+    if (Is(command, "verify"))
+    {
+        var diagnostics = new RepositoryDiagnostics();
+        var report = await diagnostics.VerifyAsync(repository, cancellation.Token);
+        Console.WriteLine($"Run directories: {report.RunDirectories:N0}");
+        Console.WriteLine($"Manifests read:  {report.ManifestsRead:N0}");
+        Console.WriteLine($"File entries:    {report.FilesChecked:N0}");
+        Console.WriteLine($"Objects checked: {report.ObjectsChecked:N0}");
+        Console.WriteLine($"Bytes checked:   {report.ObjectBytesChecked:N0}");
+        PrintRepositoryIssues(report.Issues);
+        Console.WriteLine(report.IsHealthy ? "Repository verification passed." : "Repository verification found problems.");
+        return report.IsHealthy ? 0 : 2;
+    }
+
+    if (Is(command, "recover"))
+    {
+        var diagnostics = new RepositoryDiagnostics();
+        var report = await diagnostics.InspectRecoveryAsync(repository, cancellation.Token);
+        Console.WriteLine($"Completed run directories:       {report.CompletedRunsFound:N0}");
+        Console.WriteLine($"Interrupted staging directories: {report.StagingRuns.Count:N0}");
+        foreach (var run in report.StagingRuns)
+        {
+            Console.WriteLine($"  {run.RunId}: {run.Files:N0} files / {run.Bytes:N0} bytes, last changed {run.LastModifiedUtc:yyyy-MM-dd HH:mm:ss} UTC, manifest {(run.HasManifest ? "present" : "absent")}");
+        }
+        Console.WriteLine($"Unreferenced object candidates:  {report.UnreferencedObjectCandidates:N0} ({report.UnreferencedObjectBytes:N0} bytes)");
+        PrintRepositoryIssues(report.Warnings);
+        Console.WriteLine("Inspection only: no backup objects or manifests were deleted or changed.");
+        Console.WriteLine("To retry an interrupted backup, run the desired backup command again. Staged runs are not resumed automatically.");
+        return report.Warnings.Count == 0 && report.StagingRuns.Count == 0 && report.UnreferencedObjectCandidates == 0 ? 0 : 2;
     }
 
     if (Is(command, "backup"))
@@ -162,7 +194,7 @@ catch (OperationCanceledException)
     Console.WriteLine("Operation cancelled. Completed backup runs and existing restore files were left intact.");
     return 130;
 }
-catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidDataException or InvalidOperationException)
+catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidDataException or InvalidOperationException or JsonException)
 {
     Console.Error.WriteLine($"Operation failed: {exception.Message}");
     return 1;
@@ -190,6 +222,20 @@ static void PrintUsage()
     Console.WriteLine("  HomeFileBackup.Cli backup <config-file> [Full|Differential|Incremental]");
     Console.WriteLine("  HomeFileBackup.Cli list <config-file>");
     Console.WriteLine("  HomeFileBackup.Cli restore <config-file> <run-id> <empty-destination>");
+    Console.WriteLine("  HomeFileBackup.Cli verify <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli recover <config-file>");
+}
+
+static void PrintRepositoryIssues(IReadOnlyList<RepositoryDiagnosticIssue> issues)
+{
+    if (issues.Count == 0)
+        return;
+
+    Console.WriteLine($"Issues: {issues.Count:N0} (showing up to 20)");
+    foreach (var issue in issues.Take(20))
+        Console.WriteLine($"  [{issue.Code}] {issue.Location}: {issue.Message}");
+    if (issues.Count > 20)
+        Console.WriteLine($"  ... and {issues.Count - 20:N0} more");
 }
 
 static void PrintProgress(BackupProgress progress)

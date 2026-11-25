@@ -1,0 +1,414 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace HomeFileBackup.Core;
+
+public sealed record RepositoryDiagnosticIssue(string Code, string Location, string Message);
+
+public sealed record RepositoryVerificationReport(
+    int RunDirectories,
+    int ManifestsRead,
+    int FilesChecked,
+    int ObjectsChecked,
+    long ObjectBytesChecked,
+    IReadOnlyList<RepositoryDiagnosticIssue> Issues)
+{
+    public bool IsHealthy => Issues.Count == 0;
+}
+
+public sealed record StagingRunReport(
+    string RunId,
+    DateTimeOffset LastModifiedUtc,
+    int Files,
+    long Bytes,
+    bool HasManifest);
+
+public sealed record RepositoryRecoveryReport(
+    int CompletedRunsFound,
+    IReadOnlyList<StagingRunReport> StagingRuns,
+    int UnreferencedObjectCandidates,
+    long UnreferencedObjectBytes,
+    IReadOnlyList<RepositoryDiagnosticIssue> Warnings);
+
+/// <summary>Integrity and conservative interrupted-run diagnostics for a backup repository.</summary>
+public sealed class RepositoryDiagnostics
+{
+    private const int BufferSize = 1024 * 1024;
+
+    public async Task<RepositoryVerificationReport> VerifyAsync(
+        BackupRepository repository,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        var issues = new List<RepositoryDiagnosticIssue>();
+        if (!Directory.Exists(repository.RootPath))
+        {
+            issues.Add(new RepositoryDiagnosticIssue("RepositoryMissing", repository.RootPath,
+                "The repository directory does not exist."));
+            return new RepositoryVerificationReport(0, 0, 0, 0, 0, issues);
+        }
+
+        await using var repositoryLock = AcquireRepositoryLock(repository);
+
+        var runDirectories = Directory.Exists(repository.RunsPath)
+            ? Directory.EnumerateDirectories(repository.RunsPath).ToArray()
+            : [];
+        var manifests = new List<(string RunId, BackupManifest Manifest)>();
+        foreach (var runDirectory in runDirectories)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var runId = Path.GetFileName(runDirectory);
+            if (!BackupConfigurationStore.IsSafeSegment(runId))
+            {
+                issues.Add(new RepositoryDiagnosticIssue("InvalidRunDirectory", runDirectory,
+                    "Run directory name is not a safe path segment."));
+                continue;
+            }
+
+            if (!File.Exists(Path.Combine(runDirectory, "manifest.json")))
+            {
+                issues.Add(new RepositoryDiagnosticIssue("ManifestMissing", runDirectory,
+                    "Published run directory has no manifest."));
+                continue;
+            }
+
+            try
+            {
+                manifests.Add((runId, await repository.ReadManifestAsync(runId, cancellationToken)));
+            }
+            catch (Exception exception) when (IsRepositoryReadError(exception))
+            {
+                issues.Add(new RepositoryDiagnosticIssue("ManifestInvalid", runDirectory, exception.Message));
+            }
+        }
+
+        var validHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (runId, manifest) in manifests)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!manifest.Verified)
+                issues.Add(new RepositoryDiagnosticIssue("RunNotVerified", runId, "Run manifest is not marked verified."));
+            if (!manifest.IsComplete)
+                issues.Add(new RepositoryDiagnosticIssue("RunIncomplete", runId, "Run manifest records skipped or unreadable source files."));
+
+            if (!Enum.IsDefined(manifest.Kind))
+            {
+                issues.Add(new RepositoryDiagnosticIssue("RunKindInvalid", runId, "Run manifest has an unknown backup type."));
+            }
+            else
+            {
+                try
+                {
+                    await repository.ValidateChainAsync(manifest, cancellationToken);
+                }
+                catch (Exception exception) when (IsRepositoryReadError(exception))
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("ChainInvalid", runId, exception.Message));
+                }
+            }
+
+            var sourceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var source in manifest.Sources ?? [])
+            {
+                if (source is null)
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("SourceInvalid", runId, "Manifest contains a null source entry."));
+                    continue;
+                }
+
+                if (!BackupConfigurationStore.IsSafeSegment(source.SourceId) || !sourceIds.Add(source.SourceId))
+                    issues.Add(new RepositoryDiagnosticIssue("SourceInvalid", runId,
+                        "Manifest contains an unsafe or duplicate source ID."));
+            }
+
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in manifest.Files ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (file is null)
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("FileEntryInvalid", runId, "Manifest contains a null file entry."));
+                    continue;
+                }
+
+                if (file.Length < 0 || !sourceIds.Contains(file.SourceId) || !IsSafeRelativePath(file.RelativePath))
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("FileEntryInvalid", runId,
+                        $"Manifest file entry is invalid: {file.RelativePath}"));
+                    continue;
+                }
+
+                if (!seenPaths.Add($"{file.SourceId}/{file.RelativePath.Replace('\\', '/') }"))
+                    issues.Add(new RepositoryDiagnosticIssue("DuplicateFilePath", runId,
+                        $"Manifest contains a duplicate path: {file.RelativePath}"));
+
+                string expectedObjectPath;
+                string normalizedHash;
+                try
+                {
+                    expectedObjectPath = Path.GetRelativePath(repository.RootPath, repository.GetObjectPath(file.Sha256))
+                        .Replace('\\', '/');
+                    normalizedHash = file.Sha256.ToLowerInvariant();
+                }
+                catch (Exception exception) when (exception is ArgumentException or NullReferenceException)
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("ObjectReferenceInvalid", runId,
+                        $"Manifest contains an invalid SHA-256 for {file.RelativePath}."));
+                    continue;
+                }
+
+                validHashes.Add(normalizedHash);
+                if (!string.Equals(expectedObjectPath, file.ObjectPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    issues.Add(new RepositoryDiagnosticIssue("ObjectPathInvalid", runId,
+                        $"Object path does not match SHA-256 for {file.RelativePath}."));
+                }
+            }
+        }
+
+        var checkedObjects = new Dictionary<string, (bool Valid, long Length)>(StringComparer.OrdinalIgnoreCase);
+        var filesChecked = 0;
+        long bytesChecked = 0;
+        foreach (var (runId, manifest) in manifests)
+        {
+            foreach (var file in manifest.Files ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (file is null)
+                    continue;
+                if (file.Length < 0 || !IsValidSha256(file.Sha256) || !validHashes.Contains(file.Sha256))
+                    continue;
+
+                var hash = file.Sha256.ToLowerInvariant();
+                if (!checkedObjects.TryGetValue(hash, out var objectState))
+                {
+                    var objectPath = repository.GetObjectPath(hash);
+                    if (!File.Exists(objectPath))
+                    {
+                        issues.Add(new RepositoryDiagnosticIssue("ObjectMissing", objectPath,
+                            $"Object referenced by run {runId} is missing."));
+                        objectState = (false, -1);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var (actualHash, actualLength) = await HashFileAsync(objectPath, cancellationToken);
+                            bytesChecked += actualLength;
+                            objectState = (string.Equals(actualHash, hash, StringComparison.Ordinal), actualLength);
+                            if (!objectState.Valid)
+                                issues.Add(new RepositoryDiagnosticIssue("ObjectHashMismatch", objectPath,
+                                    "Stored object content does not match its SHA-256 name."));
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception exception) when (IsRepositoryReadError(exception))
+                        {
+                            issues.Add(new RepositoryDiagnosticIssue("ObjectUnreadable", objectPath, exception.Message));
+                            objectState = (false, -1);
+                        }
+                    }
+
+                    checkedObjects.Add(hash, objectState);
+                }
+
+                filesChecked++;
+                if (objectState.Valid && objectState.Length != file.Length)
+                    issues.Add(new RepositoryDiagnosticIssue("ObjectLengthMismatch", runId,
+                        $"Stored object length does not match manifest entry: {file.RelativePath}"));
+            }
+        }
+
+        return new RepositoryVerificationReport(
+            runDirectories.Length,
+            manifests.Count,
+            filesChecked,
+            checkedObjects.Count,
+            bytesChecked,
+            issues);
+    }
+
+    public async Task<RepositoryRecoveryReport> InspectRecoveryAsync(
+        BackupRepository repository,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        if (!Directory.Exists(repository.RootPath))
+            return new RepositoryRecoveryReport(0, [], 0, 0, []);
+
+        await using (AcquireRepositoryLock(repository))
+        {
+            var warnings = new List<RepositoryDiagnosticIssue>();
+            var referencedHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var completedRuns = Directory.Exists(repository.RunsPath)
+                ? Directory.EnumerateDirectories(repository.RunsPath).ToArray()
+                : [];
+            foreach (var runDirectory in completedRuns)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var runId = Path.GetFileName(runDirectory);
+                var manifestPath = Path.Combine(runDirectory, "manifest.json");
+                if (!File.Exists(manifestPath))
+                {
+                    warnings.Add(new RepositoryDiagnosticIssue("PublishedRunWithoutManifest", runDirectory,
+                        "This directory cannot be listed or restored as a run."));
+                    continue;
+                }
+
+                await AddManifestReferencesAsync(manifestPath, runId, referencedHashes, warnings, cancellationToken);
+            }
+
+            var stagingRuns = new List<StagingRunReport>();
+            if (Directory.Exists(repository.StagingPath))
+            {
+                foreach (var stagingDirectory in Directory.EnumerateDirectories(repository.StagingPath))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var runId = Path.GetFileName(stagingDirectory);
+                    var manifestPath = Path.Combine(stagingDirectory, "manifest.json");
+                    var files = Directory.EnumerateFiles(stagingDirectory, "*", SearchOption.AllDirectories).ToArray();
+                    long bytes = 0;
+                    foreach (var file in files)
+                    {
+                        try { bytes += new FileInfo(file).Length; }
+                        catch (IOException) { }
+                    }
+
+                    var hasManifest = File.Exists(manifestPath);
+                    stagingRuns.Add(new StagingRunReport(runId,
+                        new DateTimeOffset(Directory.GetLastWriteTimeUtc(stagingDirectory), TimeSpan.Zero),
+                        files.Length, bytes, hasManifest));
+                    if (hasManifest)
+                        await AddManifestReferencesAsync(manifestPath, runId, referencedHashes, warnings, cancellationToken);
+                }
+            }
+
+            var objectCandidates = 0;
+            long candidateBytes = 0;
+            if (Directory.Exists(repository.ObjectsPath))
+            {
+                foreach (var objectFile in Directory.EnumerateFiles(repository.ObjectsPath, "*", SearchOption.AllDirectories))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var hash = Path.GetFileName(objectFile);
+                    var prefix = Path.GetFileName(Path.GetDirectoryName(objectFile));
+                    if (!IsValidSha256(hash) || !string.Equals(prefix, hash[..2], StringComparison.OrdinalIgnoreCase))
+                    {
+                        warnings.Add(new RepositoryDiagnosticIssue("UnexpectedObjectFile", objectFile,
+                            "File does not use the repository's SHA-256 object layout."));
+                        continue;
+                    }
+
+                    if (referencedHashes.Contains(hash))
+                        continue;
+
+                    objectCandidates++;
+                    try { candidateBytes += new FileInfo(objectFile).Length; }
+                    catch (IOException exception)
+                    {
+                        warnings.Add(new RepositoryDiagnosticIssue("ObjectSizeUnavailable", objectFile, exception.Message));
+                    }
+                }
+            }
+
+            return new RepositoryRecoveryReport(completedRuns.Length, stagingRuns, objectCandidates, candidateBytes, warnings);
+        }
+    }
+
+    private static async Task AddManifestReferencesAsync(
+        string manifestPath,
+        string runId,
+        ISet<string> referencedHashes,
+        ICollection<RepositoryDiagnosticIssue> warnings,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = new FileStream(manifestPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var manifest = await JsonSerializer.DeserializeAsync<BackupManifest>(stream, BackupRepository.JsonOptions, cancellationToken);
+            if (manifest is null || manifest.SchemaVersion != 1 || manifest.RunId != runId)
+            {
+                warnings.Add(new RepositoryDiagnosticIssue("RecoveryManifestInvalid", manifestPath,
+                    "Manifest schema or run ID is invalid; orphan-object assessment may be incomplete."));
+                return;
+            }
+
+            foreach (var file in manifest.Files ?? [])
+            {
+                if (file is null)
+                {
+                    warnings.Add(new RepositoryDiagnosticIssue("RecoveryFileEntryInvalid", manifestPath,
+                        "Manifest contains a null file entry; orphan-object assessment may be incomplete."));
+                    continue;
+                }
+
+                if (IsValidSha256(file.Sha256))
+                    referencedHashes.Add(file.Sha256);
+                else
+                    warnings.Add(new RepositoryDiagnosticIssue("RecoveryHashInvalid", manifestPath,
+                        "Manifest contains an invalid object hash; orphan-object assessment may be incomplete."));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (IsRepositoryReadError(exception))
+        {
+            warnings.Add(new RepositoryDiagnosticIssue("RecoveryManifestUnreadable", manifestPath,
+                $"{exception.Message} Orphan-object assessment may be incomplete."));
+        }
+    }
+
+    private static bool IsSafeRelativePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path))
+            return false;
+        var segments = path.Replace('\\', '/').Split('/');
+        return segments.All(segment => !string.IsNullOrWhiteSpace(segment) && segment is not "." and not ".." &&
+            segment.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
+    }
+
+    private static bool IsValidSha256(string? hash) =>
+        hash is { Length: 64 } && hash.All(Uri.IsHexDigit);
+
+    private static bool IsRepositoryReadError(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            InvalidDataException or JsonException;
+
+    private static FileStream AcquireRepositoryLock(BackupRepository repository)
+    {
+        try
+        {
+            return new FileStream(Path.Combine(repository.RootPath, ".backup.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException exception)
+        {
+            throw new InvalidOperationException(
+                "Could not acquire the repository lock. A backup or another diagnostic may be running; retry when it finishes.", exception);
+        }
+    }
+
+    private static async Task<(string Hash, long Length)> HashFileAsync(
+        string path,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[BufferSize];
+        long length = 0;
+        int read;
+        while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+        {
+            hasher.AppendData(buffer, 0, read);
+            length += read;
+        }
+
+        return (Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant(), length);
+    }
+}
