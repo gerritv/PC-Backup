@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace HomeFileBackup.Core;
-
+// comment added to trigger incremental backu
 public sealed class FullBackupEngine
 {
     private const int BufferSize = 1024 * 1024;
