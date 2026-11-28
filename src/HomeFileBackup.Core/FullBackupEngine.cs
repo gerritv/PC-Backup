@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace HomeFileBackup.Core;
-// comment added to trigger incremental backu
 public sealed class FullBackupEngine
 {
     private const int BufferSize = 1024 * 1024;
@@ -11,11 +10,14 @@ public sealed class FullBackupEngine
         BackupConfiguration configuration,
         BackupKind kind = BackupKind.Full,
         Action<BackupProgress>? reportProgress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<string>? runIdCreated = null)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         if (!Enum.IsDefined(kind))
             throw new ArgumentOutOfRangeException(nameof(kind));
+        var runId = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
+        runIdCreated?.Invoke(runId);
         var repository = new BackupRepository(configuration);
         string? parentRunId = null;
         string? baseRunId = null;
@@ -50,7 +52,6 @@ public sealed class FullBackupEngine
                 throw new InvalidOperationException($"Backup repository overlaps source root {source.Path}; choose a separate destination.");
             }
         }
-        var runId = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
         var stagingRunPath = Path.Combine(repository.StagingPath, runId);
         var finalRunPath = Path.Combine(repository.RunsPath, runId);
         Directory.CreateDirectory(repository.RootPath);

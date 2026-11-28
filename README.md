@@ -54,6 +54,8 @@ dotnet run --project src/HomeFileBackup.Cli -- recover "$env:USERPROFILE\PC-Back
 
 Both commands acquire the repository lock, so run them when no backup is active. `verify` checks manifest structure, Full/Differential/Incremental chain links, object paths, SHA-256 values, and lengths. `recover` reports staging directories and objects not referenced by completed or staged manifests, and changes no backup data. Neither command resumes an interrupted run or deletes candidates. Retry by running the desired backup type again; published runs remain available, while the new run reuses valid objects already present.
 
+Failed, cancelled, and interrupted backup outcomes are appended to `%LOCALAPPDATA%\HomeFileBackup\Logs\backup-events.jsonl`. Successful runs are not logged. Interrupted outcomes are recorded when `recover` discovers staging data; logging does not delete or resume it.
+
 Each run manifest describes the complete tree at that point, so restore selects a single run. Differential runs record the most recent verified Full as their base and parent. Incremental runs record that Full and the preceding complete run as parent. Every file is hashed on read; content with an already stored SHA-256 reuses its immutable object. Existing objects are verified before reuse, and newly written objects are read back and checked. Restores validate chain links, then verify each file's length and hash, and refuse to overwrite an existing non-empty destination. The repository cannot overlap a configured source root.
 
 ## Current limitations

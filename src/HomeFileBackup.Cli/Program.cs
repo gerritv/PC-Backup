@@ -134,6 +134,17 @@ try
     {
         var diagnostics = new RepositoryDiagnostics();
         var report = await diagnostics.InspectRecoveryAsync(repository, cancellation.Token);
+        var eventLog = new BackupEventLog();
+        try
+        {
+            var newlyLogged = await eventLog.RecordInterruptedRunsAsync(configuration, report.StagingRuns, cancellation.Token);
+            if (newlyLogged > 0)
+                Console.WriteLine($"Logged {newlyLogged:N0} interrupted backup event(s) to {eventLog.LogPath}");
+        }
+        catch (Exception exception) when (IsExpectedIo(exception))
+        {
+            Console.Error.WriteLine($"Could not write the backup event log: {exception.Message}");
+        }
         Console.WriteLine($"Completed run directories:       {report.CompletedRunsFound:N0}");
         Console.WriteLine($"Interrupted staging directories: {report.StagingRuns.Count:N0}");
         foreach (var run in report.StagingRuns)
@@ -158,7 +169,26 @@ try
             return 1;
         }
         var engine = new FullBackupEngine();
-        var manifest = await engine.CreateAsync(configuration, kind.Value, PrintProgress, cancellation.Token);
+        var eventLog = new BackupEventLog();
+        string? runId = null;
+        BackupManifest manifest;
+        try
+        {
+            manifest = await engine.CreateAsync(configuration, kind.Value, PrintProgress, cancellation.Token,
+                createdRunId => runId = createdRunId);
+        }
+        catch (OperationCanceledException)
+        {
+            await TryLogBackupEventAsync(eventLog, runId, "Cancelled", kind.Value, repository.RootPath,
+                "Backup was cancelled before publication.");
+            throw;
+        }
+        catch (Exception exception)
+        {
+            await TryLogBackupEventAsync(eventLog, runId, "Failed", kind.Value, repository.RootPath,
+                exception.Message);
+            throw;
+        }
         Console.WriteLine();
         Console.WriteLine($"Run: {manifest.RunId}");
         Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
@@ -166,6 +196,11 @@ try
         Console.WriteLine($"Complete: {manifest.IsComplete}");
         Console.WriteLine($"Repository: {repository.RootPath}");
         PrintRunIssues(manifest.Issues);
+        if (!manifest.IsComplete)
+        {
+            await TryLogBackupEventAsync(eventLog, manifest.RunId, "Failed", kind.Value, repository.RootPath,
+                $"Run was published with {manifest.Issues.Count:N0} source issue(s) and is incomplete.");
+        }
         return manifest.IsComplete ? 0 : 2;
     }
 
@@ -207,6 +242,25 @@ static bool Is(string? value, string expected) =>
 
 static bool IsExpectedIo(Exception exception) =>
     exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
+
+static async Task TryLogBackupEventAsync(
+    BackupEventLog eventLog,
+    string? runId,
+    string status,
+    BackupKind kind,
+    string repositoryPath,
+    string details)
+{
+    try
+    {
+        await eventLog.AppendAsync(runId ?? $"unknown-{Guid.NewGuid():N}", status, kind.ToString(), repositoryPath, details);
+        Console.Error.WriteLine($"Logged {status.ToLowerInvariant()} backup event to {eventLog.LogPath}");
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine($"Could not write the backup event log: {exception.Message}");
+    }
+}
 
 static string FormatElapsed(TimeSpan elapsed) =>
     $"{(long)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
