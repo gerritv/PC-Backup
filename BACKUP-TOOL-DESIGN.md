@@ -27,6 +27,12 @@ This is a file recovery tool, not a bare-metal or blank-disk recovery product.
 
 Do not name the new format `.mrimgx` or imply Reflect compatibility. Use an explicitly owned format and versioned manifest. Keep a future reader/importer for Reflect backups as a separate research item. File/folder backups and disk images are distinct in Reflect; the user's goal is file-level recovery.
 
+## Reparse-point policy
+
+**Decision — November 29, 2026:** preserve supported symbolic links and junctions as link entries in the backup, recording their kind and target without traversing the target by default. This keeps links visible and restorable without expanding scope, duplicating linked data, or creating traversal loops. A restore should recreate the link when the destination supports it and report clearly when it cannot. Relative and absolute targets must be retained as recorded; links whose targets are outside the restored tree may not resolve at an alternate location.
+
+Reparse points cover more than ordinary links. Cloud placeholders, volume mount points, and filter-specific reparse tags need type-aware handling; unknown or unsupported types should remain reported and untraversed. Following a link target can be a separate explicit option with cycle and scope checks. The current scanner still skips directory reparse points; implementing link-entry support remains future work.
+
 ## Proposed initial architecture
 
 Start as a single-user Windows desktop application with a small core library and a command-line runner for scheduling and diagnostics. Keep backup logic independent of the UI. Keep the solution and build workflow VS Code friendly (`dotnet` CLI, workspace tasks and launch configuration as useful).
@@ -59,7 +65,7 @@ The first implementation should favor a simple, documented container/repository 
 
 - Windows UI: WPF or WinUI; select after choosing the target .NET version and checking the VS Code workflow.
 - Scope of `%USERPROFILE%\AppData`: all subfolders or selected Local/Roaming/LocalLow roots, and default exclusions for caches/temp data.
-- Whether to back up NTFS ACLs, alternate data streams, hard links, and junction targets; initial release should avoid following directory junctions by default to prevent loops or unexpected scope expansion.
+- Whether to back up NTFS ACLs, alternate data streams, and hard links. The reparse-point policy is set above: preserve supported symbolic links and junctions without following them by default.
 - Backup storage layout and chunking granularity; choose after sizing typical datasets and deciding whether deduplication is worth the added complexity.
 - Encryption/key recovery requirements for data on the network share.
 - Exact retention/free-space cleanup sequencing after the Reflect manual review.
@@ -95,7 +101,22 @@ The goal is a dependable file-backup app ready for real use by December 20, four
 - **Dec 14–17:** add retention/free-space policy, run history/reporting, interruption handling, and scheduled execution.
 - **Dec 18–20:** run restore drills against representative data on both PCs, fix data-loss risks, and prepare installation/use instructions. Treat a completed restore drill as the release gate.
 
-The CLI is the delivery path if a polished GUI would put the backup/restore safety gate at risk. A minimal GUI can be added once the same tested core workflow is usable.
+### Next milestone: source-selection GUI
+
+Before the larger representative-data restore drill, build a small Windows GUI for reviewing and selecting backup source folders. The tested backup engine remains the engine behind the interface; this milestone focuses on making backup scope understandable and editable.
+
+- Browse familiar locations and drives in an expandable folder tree, loading subfolders as they are opened.
+- Use checked, unchecked, and partially checked states to show included folders and folders with selected descendants.
+- Add selected paths to a separate source list that shows the exact folders to be backed up; allow removing entries and saving the selection to the existing configuration.
+- Make hidden locations such as `AppData` discoverable without selecting the whole profile by default.
+- Show the effective source list and exclusions for review before a backup. Avoid broad name exclusions such as `bin` when they could hide user data.
+- Keep repository selection distinct from source selection, and preserve the existing CLI for diagnostics and scripted use.
+
+The Dec 18–20 representative-data restore drill follows this milestone and remains the release gate. If GUI work threatens that drill, keep the interface minimal and use the CLI for the backup and restore operations.
+
+**Milestone status — November 28, 2026:** implemented as a small WPF configuration editor. It browses Quick access locations and available drives, loads folder children on demand, displays exact source paths and exclusions, supports nested folder selection through source roots plus path exclusions, and saves back to the existing versioned configuration. The backup engine and repository format are unchanged. The solution build is the current compile check; interactive use against representative selections remains part of the larger restore drill.
+
+**Progress update — November 29, 2026:** the GUI was used to prepare a broader source selection, and a Full run completed to `\\CIRCULARSTORE\ClientFileBackups\GV-DT`: run `20261129-194724-42256b148cb34b6683b75a0c1a6a9515`, 97,958 file entries, `Verified: true`, `Complete: false`, with one unreadable transient file under `.git\refs\codex\turn-diffs\checkpoints`. The user believes the file disappeared because the backup GUI was opened during the run and chose not to repeat the >2-hour Full. Use this run as the next restore-drill candidate and record that known omission; do not schedule another Full just to clear it.
 
 ### Immediate implementation order
 
@@ -119,7 +140,7 @@ Use these as comparison points when measuring the replacement on the same PCs an
 - Implemented: Full, Differential, and Incremental backup modes. Manifests remain complete point-in-time trees; Differential links to its Full base, and Incremental links to the preceding run and Full base.
 - Implemented: SHA-256-addressed immutable objects. Every source file is hashed; unchanged content reuses its object. Existing objects are checked before reuse, and new objects are read back and verified before run publication.
 - Implemented: whole-run restore to an empty destination, with path containment checks, source/repository overlap guards, chain validation, and per-file length/hash verification.
-- Implemented: `verify` and `recover` hold the repository lock. `verify` checks published run manifests, chain links, referenced object paths, lengths, and SHA-256 values. It passed against the USB Full repository and again after Differential on 2026-11-25; the two-run check covered 2 manifests, 35,088 file entries, 13,938 unique objects, and 7,497,402,672 object bytes. Verification after the USB Incremental run remains pending. `recover` reports abandoned staging directories and unreferenced object candidates without deleting or resuming data; this recovery path remains unexercised. An interrupted run is retried as a new run; immutable objects already present are reused after verification.
+- Implemented and exercised: `verify` and `recover` hold the repository lock. `verify` checks published run manifests, chain links, referenced object paths, lengths, and SHA-256 values. On 2026-11-28, verification passed across all three USB runs: 52,632 file entries, 13,941 unique objects, and 7,497,438,818 object bytes checked. An isolated cancellation and recovery exercise on 2026-11-28 found the interrupted staging data, confirmed it was left untouched, and verified a fresh retry. This covers orderly cancellation and recovery inspection; it does not establish crash, power-loss, or device-disconnect behavior. Immutable objects already present are reused after verification.
 - Verified: solution builds with .NET 10 (zero warnings/errors). On 2026-11-25, Full, Differential, and Incremental runs completed and verified on `\\circularstore\Users\gerrit\PC-BackupTesting` (Windows Server 2012 R2 / DriveBender), for `OneDrive\Documents\My Projects`: 17,544 files and about 7.31 GiB, with `node_modules`, `.git`, `bin`, and `obj` excluded.
 - The test chain linked Incremental -> Differential -> Full, with the Full recorded as the base. Each run's manifest was complete and verified. Restoring the Incremental point to a fresh temporary directory reconstructed all 17,544 files / 7,665,981,071 bytes; the restore engine verified file lengths and hashes, and the drill file's restored SHA-256 matched the live source.
 - The drill file changed in all three snapshots; the Incremental edit added trailing whitespace. Other files changed between runs because implementation source files were still being edited inside the selected My Projects source tree. This was a real share/DriveBender/OneDrive path exercise, but not a pristine unchanged-tree dedup benchmark.

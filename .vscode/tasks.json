@@ -2,10 +2,10 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "build app",
+      "label": "build solution",
       "type": "process",
       "command": "dotnet",
-      "args": ["build", "src/HomeFileBackup.Cli/HomeFileBackup.Cli.csproj"],
+      "args": ["build", "HomeFileBackup.sln"],
       "problemMatcher": "$msCompile",
       "group": "build"
     }

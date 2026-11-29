@@ -95,6 +95,19 @@ public static class BackupConfigurationStore
         BackupConfiguration configuration,
         string path,
         CancellationToken cancellationToken = default)
+        => await SaveCoreAsync(configuration, path, overwrite: false, cancellationToken);
+
+    public static async Task SaveReplacingAsync(
+        BackupConfiguration configuration,
+        string path,
+        CancellationToken cancellationToken = default)
+        => await SaveCoreAsync(configuration, path, overwrite: true, cancellationToken);
+
+    private static async Task SaveCoreAsync(
+        BackupConfiguration configuration,
+        string path,
+        bool overwrite,
+        CancellationToken cancellationToken)
     {
         Validate(configuration);
         var fullPath = Path.GetFullPath(path);
@@ -112,7 +125,7 @@ public static class BackupConfigurationStore
                 await stream.FlushAsync(cancellationToken);
             }
 
-            File.Move(temporaryPath, fullPath, overwrite: false);
+            File.Move(temporaryPath, fullPath, overwrite);
         }
         finally
         {

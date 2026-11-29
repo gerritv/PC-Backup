@@ -5,7 +5,7 @@ A C#/.NET 10 Windows file backup prototype, developed in VS Code with the .NET C
 ## Build
 
 ```powershell
-dotnet build src/HomeFileBackup.Cli/HomeFileBackup.Cli.csproj
+dotnet build HomeFileBackup.sln
 ```
 
 ## Configure
@@ -15,6 +15,16 @@ dotnet run --project src/HomeFileBackup.Cli -- config init "$env:USERPROFILE\PC-
 ```
 
 The configuration has a separate repository subfolder for this PC. Edit each source's `ExcludePatterns` array before scanning or backing up. A bare name matches that file or directory name anywhere in the tree; useful examples include `node_modules`, `.git`, `bin`, and `obj`.
+
+### Windows source-selection GUI
+
+Open the configuration in the folder-selection window, review the exact source roots and their exclusions, then save the configuration:
+
+```powershell
+dotnet run --project src/HomeFileBackup.Gui -- backup.config.json
+```
+
+The tree shows Quick access and available drives. Expand **User profile (includes hidden folders)** to browse locations such as `AppData`; subfolders are listed only when expanded. Check or uncheck folders to add source roots or scope folder exclusions. Use **Add folder by path** for any folder not shown in the tree. Exclusions for a selected source are editable as one pattern per line; the **Skip Thumbs.db** option updates all configured sources. The GUI edits only source selection and exclusions; the repository path and machine ID remain as configured. The CLI remains available for scans, backups, restores, and repository diagnostics.
 
 ## Scan
 
@@ -60,4 +70,4 @@ Each run manifest describes the complete tree at that point, so restore selects 
 
 ## Current limitations
 
-Retention, VSS snapshots, file-by-file restore selection, scheduled execution, and an installer are still to come. On 2026-11-25, Full, Differential, and Incremental runs were exercised against `\\circularstore\Users\gerrit\PC-BackupTesting` (Windows Server 2012 R2 / DriveBender), using `OneDrive\Documents\My Projects` as the source (17,544 files, about 7.31 GiB; `node_modules`, `.git`, `bin`, and `obj` excluded). Each run completed and verified. A restore of the Incremental point reconstructed all 17,544 files, and the edited restore-drill file's SHA-256 matched the source. During the drill, only a few files changed between runs because backup implementation files were also being developed inside the selected My Projects tree; the drill file itself changed in each run, including a trailing-whitespace-only Incremental edit. A separate USB smoke test on the 2 TB `E:` drive completed Full, Differential, and Incremental runs; restoring its three-file Incremental point reproduced all source hashes. The test repository remains at `E:\PC-Backup-USB-Repository-Test\GV-DT-USB-DRILL`. A Full, Differential, and Incremental backup of the same 17,544-file source to `E:\PC-Backup\GV-DT` completed. The Differential had no path additions or removals and introduced two documentation objects totaling 20,193 bytes. The Incremental had no path additions or removals and introduced three objects totaling 36,146 bytes for changes to `README.md`, `BACKUP-TOOL-DESIGN.md`, and `FullBackupEngine.cs`. Repository verification passed after Full and Differential: 35,088 file entries and 13,938 unique objects totaling 7,497,402,672 bytes checked; a verification after Incremental remains to be run. Restoring the Incremental point reconstructed all 17,544 files / 7,666,008,031 bytes, with the restore engine checking each file's length and SHA-256. The interruption-recovery exercise remains outstanding. These checks validate repository and restore paths, but do not establish unattended reliability, power-loss recovery, retention safety, or behavior during disconnects. Keep a separate backup until those cases are exercised.
+Retention, VSS snapshots, file-by-file restore selection, scheduled execution, and an installer are still to come. On 2026-11-25, Full, Differential, and Incremental runs were exercised against `\\circularstore\Users\gerrit\PC-BackupTesting` (Windows Server 2012 R2 / DriveBender), using `OneDrive\Documents\My Projects` as the source (17,544 files, about 7.31 GiB; `node_modules`, `.git`, `bin`, and `obj` excluded). Each run completed and verified. A restore of the Incremental point reconstructed all 17,544 files, and the edited restore-drill file's SHA-256 matched the source. During the drill, only a few files changed between runs because backup implementation files were also being developed inside the selected My Projects tree; the drill file itself changed in each run, including a trailing-whitespace-only Incremental edit. A separate USB smoke test on the 2 TB `E:` drive completed Full, Differential, and Incremental runs; restoring its three-file Incremental point reproduced all source hashes. The test repository remains at `E:\PC-Backup-USB-Repository-Test\GV-DT-USB-DRILL`. A Full, Differential, and Incremental backup of the same 17,544-file source to `E:\PC-Backup\GV-DT` completed. The Differential had no path additions or removals and introduced two documentation objects totaling 20,193 bytes. The Incremental had no path additions or removals and introduced three objects totaling 36,146 bytes for changes to `README.md`, `BACKUP-TOOL-DESIGN.md`, and `FullBackupEngine.cs`. Post-Incremental repository verification passed across 3 run directories and manifests, 52,632 file entries, 13,941 unique objects, and 7,497,438,818 object bytes checked. Restoring the Incremental point reconstructed all 17,544 files / 7,666,008,031 bytes, with the restore engine checking each file's length and SHA-256. An isolated orderly-cancellation and recovery exercise also passed: recovery identified the interrupted staging data, left it untouched, and a fresh retry completed and verified. These checks validate repository and restore paths, but do not establish unattended reliability, power-loss recovery, retention safety, or behavior during disconnects. Keep a separate backup until those cases are exercised.

@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HomeFileBackup.Core", "src\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HomeFileBackup.Cli", "src\HomeFileBackup.Cli\HomeFileBackup.Cli.csproj", "{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HomeFileBackup.Gui", "src\HomeFileBackup.Gui\HomeFileBackup.Gui.csproj", "{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -41,6 +43,10 @@ Global
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}.Release|Any CPU.Build.0 = Release|Any CPU
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}.Release|x64.ActiveCfg = Release|Any CPU
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}.Release|x64.Build.0 = Release|Any CPU
+		{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109}.Release|Any CPU.Build.0 = Release|Any CPU
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}.Release|x86.ActiveCfg = Release|Any CPU
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
@@ -50,5 +56,6 @@ Global
 	GlobalSection(NestedProjects) = preSolution
 		{3B952F38-3E25-411B-89D8-5396C4D16851} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{29CB1300-3CED-46E9-86AD-3B7D8C26B9DE} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{56BB6A34-3F72-4F0B-86BD-38A4D3F5B109} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

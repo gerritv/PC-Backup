@@ -148,7 +148,10 @@ public sealed class FullBackupEngine
                             var existingHash = await HashFileAsync(objectPath, cancellationToken);
                             if (!string.Equals(existingHash, hash, StringComparison.Ordinal))
                             {
-                                throw new InvalidOperationException($"Existing content object is corrupt and was not replaced: {objectPath}");
+                                throw new InvalidOperationException(
+                                    $"An existing content object failed its SHA-256 check and was not replaced. " +
+                                    $"Source file: {file.FullPath}. Repository object: {objectPath}. " +
+                                    $"Expected SHA-256: {hash}. Actual SHA-256: {existingHash}.");
                             }
                         }
                     }
