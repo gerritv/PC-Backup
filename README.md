@@ -49,7 +49,7 @@ dotnet run --project src/HomeFileBackup.Cli -- backup "$env:USERPROFILE\PC-Backu
 dotnet run --project src/HomeFileBackup.Cli -- list "$env:USERPROFILE\PC-Backup\backup.config.json"
 ```
 
-Restore every file from a run to a new, empty destination. Files are organized under one subfolder per configured source ID. Replace `RUN_ID_FROM_LIST` with the ID shown by the `list` command.
+Restore every file from a run to a new, empty destination. Files are organized under one subfolder per source name from that run (for example, `Documents`, `Pictures`, or `Downloads`). If source names collide, the source ID is added to distinguish them. Replace `RUN_ID_FROM_LIST` with the ID shown by the `list` command.
 
 ```powershell
 dotnet run --project src/HomeFileBackup.Cli -- restore "$env:USERPROFILE\PC-Backup\backup.config.json" RUN_ID_FROM_LIST "$env:USERPROFILE\PC-Backup\Restore-Review"

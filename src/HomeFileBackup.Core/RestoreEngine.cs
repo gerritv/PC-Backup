@@ -67,6 +67,7 @@ public sealed class RestoreEngine
             throw new InvalidDataException("Manifest contains a file with an invalid source ID or length.");
         }
 
+        var sourceFolders = CreateSourceFolderNames(manifest.Sources);
         var stopwatch = Stopwatch.StartNew();
         var filesRestored = 0;
         long bytesRestored = 0;
@@ -75,7 +76,7 @@ public sealed class RestoreEngine
         foreach (var file in manifest.Files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sourceRoot = Path.Combine(destination, file.SourceId);
+            var sourceRoot = Path.Combine(destination, sourceFolders[file.SourceId]);
             var target = GetContainedPath(sourceRoot, file.RelativePath);
             var objectPath = repository.GetObjectPath(file.Sha256);
             var expectedRelativeObject = Path.GetRelativePath(repository.RootPath, objectPath).Replace('\\', '/');
@@ -141,6 +142,56 @@ public sealed class RestoreEngine
 
         stopwatch.Stop();
         return new RestoreResult(runId, destination, filesRestored, bytesRestored, stopwatch.Elapsed);
+    }
+
+    private static Dictionary<string, string> CreateSourceFolderNames(IReadOnlyList<ManifestSource> sources)
+    {
+        var safeNames = sources.ToDictionary(
+            source => source.SourceId,
+            source => MakeSafeFolderName(source.Name),
+            StringComparer.OrdinalIgnoreCase);
+        var duplicateNames = safeNames.Values
+            .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var source in sources)
+        {
+            if (duplicateNames.Contains(safeNames[source.SourceId]))
+            {
+                safeNames[source.SourceId] = $"{safeNames[source.SourceId]} ({source.SourceId})";
+            }
+        }
+
+        return safeNames;
+    }
+
+    private static string MakeSafeFolderName(string name)
+    {
+        var invalidCharacters = Path.GetInvalidFileNameChars().ToHashSet();
+        var safeName = new string(name.Select(character =>
+                invalidCharacters.Contains(character) || char.IsControl(character) ? '_' : character)
+            .ToArray()).Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(safeName) || safeName is "." or "..")
+        {
+            return "Source";
+        }
+
+        var reservedBaseName = safeName.Split('.')[0];
+        if (reservedBaseName.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            reservedBaseName.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            reservedBaseName.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            reservedBaseName.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            (reservedBaseName.Length == 4 &&
+             (reservedBaseName.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+              reservedBaseName.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+             reservedBaseName[3] is >= '1' and <= '9'))
+        {
+            safeName = $"_{safeName}";
+        }
+
+        return safeName;
     }
 
     private static string GetContainedPath(string sourceRoot, string relativePath)
