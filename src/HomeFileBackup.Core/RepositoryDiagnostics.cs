@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -30,10 +32,112 @@ public sealed record RepositoryRecoveryReport(
     long UnreferencedObjectBytes,
     IReadOnlyList<RepositoryDiagnosticIssue> Warnings);
 
+public sealed record RetentionSetPreview(
+    string FullRunId,
+    DateTimeOffset CreatedUtc,
+    bool WouldRetain,
+    int RunCount,
+    long LogicalFileBytes);
+
+public sealed record RetentionProtectedRun(string RunId, BackupKind Kind, DateTimeOffset CreatedUtc);
+
+public sealed record RepositoryRetentionPreview(
+    int KeepFullSets,
+    long? AvailableBytes,
+    string? AvailableSpaceError,
+    IReadOnlyList<RetentionSetPreview> Sets,
+    IReadOnlyList<RetentionProtectedRun> ProtectedRuns);
+
 /// <summary>Integrity and conservative interrupted-run diagnostics for a backup repository.</summary>
 public sealed class RepositoryDiagnostics
 {
     private const int BufferSize = 1024 * 1024;
+
+    public async Task<RepositoryRetentionPreview> PreviewRetentionAsync(
+        BackupRepository repository,
+        int keepFullSets = 2,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        if (keepFullSets < 1)
+            throw new ArgumentOutOfRangeException(nameof(keepFullSets), "At least one Full set must be retained.");
+        if (!Directory.Exists(repository.RootPath))
+            return new RepositoryRetentionPreview(keepFullSets, null, "Repository directory does not exist.", [], []);
+
+        await using (AcquireRepositoryLock(repository))
+        {
+            var runs = await repository.ListRunsAsync(cancellationToken);
+            var fullRuns = runs
+                .Where(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete)
+                .OrderByDescending(run => run.CreatedUtc)
+                .ToArray();
+            var retainedIds = fullRuns.Take(keepFullSets)
+                .Select(run => run.RunId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var assignedRunIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sets = new List<RetentionSetPreview>(fullRuns.Length);
+
+            foreach (var fullRun in fullRuns)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var setRuns = runs.Where(run =>
+                    string.Equals(run.RunId, fullRun.RunId, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(run.BaseRunId, fullRun.RunId, StringComparison.OrdinalIgnoreCase)).ToArray();
+                foreach (var run in setRuns)
+                    assignedRunIds.Add(run.RunId);
+
+                long logicalBytes = 0;
+                foreach (var run in setRuns)
+                foreach (var file in run.Files)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    logicalBytes = checked(logicalBytes + file.Length);
+                }
+
+                sets.Add(new RetentionSetPreview(fullRun.RunId, fullRun.CreatedUtc,
+                    retainedIds.Contains(fullRun.RunId), setRuns.Length, logicalBytes));
+            }
+
+            long? availableBytes = null;
+            string? availableSpaceError = null;
+            try
+            {
+                var repositoryPath = Path.GetFullPath(repository.RootPath);
+                availableBytes = GetAvailableFreeBytes(repositoryPath);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                availableSpaceError = exception.Message;
+            }
+
+            var protectedRuns = runs
+                .Where(run => !assignedRunIds.Contains(run.RunId))
+                .Select(run => new RetentionProtectedRun(run.RunId, run.Kind, run.CreatedUtc))
+                .ToArray();
+            return new RepositoryRetentionPreview(keepFullSets, availableBytes, availableSpaceError, sets, protectedRuns);
+        }
+    }
+
+    private static long GetAvailableFreeBytes(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Repository free-space reporting requires Windows.");
+        if (!GetDiskFreeSpaceEx(path, out var availableBytes, out _, out _))
+        {
+            var error = new Win32Exception(Marshal.GetLastWin32Error());
+            throw new IOException($"Could not query free space for '{path}': {error.Message}", error);
+        }
+
+        return checked((long)availableBytes);
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDiskFreeSpaceEx(
+        string directoryName,
+        out ulong freeBytesAvailableToCaller,
+        out ulong totalNumberOfBytes,
+        out ulong totalNumberOfFreeBytes);
 
     public async Task<RepositoryVerificationReport> VerifyAsync(
         BackupRepository repository,

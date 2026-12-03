@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.ComponentModel;
+using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HomeFileBackup.Core;
@@ -60,7 +64,9 @@ if (command is null)
 }
 
 if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup") &&
-    !Is(command, "list") && !Is(command, "restore") && !Is(command, "verify") && !Is(command, "recover"))
+    !Is(command, "list") && !Is(command, "restore") && !Is(command, "verify") && !Is(command, "recover") &&
+    !Is(command, "retention-preview") && !Is(command, "schedule-preview") &&
+    !Is(command, "scheduled-run") && !Is(command, "schedule-install") && !Is(command, "schedule-remove"))
 {
     PrintUsage();
     return 0;
@@ -70,7 +76,9 @@ if (Is(command, "scan-config") && args.Length != 2 ||
     Is(command, "backup") && (args.Length < 2 || args.Length > 3) ||
     Is(command, "list") && args.Length != 2 ||
     Is(command, "restore") && args.Length != 4 ||
-    (Is(command, "verify") || Is(command, "recover")) && args.Length != 2)
+    (Is(command, "verify") || Is(command, "recover") || Is(command, "retention-preview") ||
+        Is(command, "schedule-preview") || Is(command, "scheduled-run") || Is(command, "schedule-remove")) && args.Length != 2 ||
+    Is(command, "schedule-install") && (args.Length < 2 || args.Length > 3))
 {
     PrintUsage();
     return 1;
@@ -92,6 +100,39 @@ try
 
     var configuration = await BackupConfigurationStore.LoadAsync(args[1], cancellation.Token);
     var repository = new BackupRepository(configuration);
+    BackupKind? scheduledKind = null;
+
+    if (Is(command, "schedule-preview") || Is(command, "scheduled-run"))
+    {
+        if (!Directory.Exists(repository.RootPath))
+        {
+            Console.Error.WriteLine($"Schedule cannot be calculated because the repository is unavailable: {repository.RootPath}");
+            return 2;
+        }
+
+        var runs = await repository.ListRunsAsync(cancellation.Token);
+        var decision = BackupSchedulePlanner.ChooseNext(runs, DateTimeOffset.Now);
+        Console.WriteLine($"Schedule decision: {decision.Kind?.ToString() ?? "No backup"}");
+        Console.WriteLine(decision.Reason);
+        scheduledKind = decision.Kind;
+        if (Is(command, "schedule-preview") || scheduledKind is null)
+            return 0;
+    }
+
+    if (Is(command, "schedule-install"))
+    {
+        var dailyTime = args.Length == 3 ? args[2] : "02:00";
+        if (!TimeOnly.TryParseExact(dailyTime, "HH:mm", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out _))
+        {
+            Console.Error.WriteLine("Schedule time must use 24-hour HH:mm format, such as 02:00 or 21:30.");
+            return 1;
+        }
+        return await InstallScheduleAsync(configuration, args[1], dailyTime, cancellation.Token);
+    }
+
+    if (Is(command, "schedule-remove"))
+        return await RemoveScheduleAsync(configuration, cancellation.Token);
 
     if (Is(command, "scan-config"))
     {
@@ -107,10 +148,30 @@ try
             return 0;
         }
 
-        Console.WriteLine("Run ID                                 Created (UTC)          Type          Status       Files");
+        var runsById = runs.ToDictionary(run => run.RunId, StringComparer.OrdinalIgnoreCase);
         foreach (var run in runs)
         {
-            Console.WriteLine($"{run.RunId,-38} {run.CreatedUtc:yyyy-MM-dd HH:mm:ss}  {run.Kind,-12} {(run.IsComplete ? "Complete" : "Incomplete"),-12} {run.Files.Count,8:N0}");
+            Console.WriteLine($"Run: {run.RunId}");
+            Console.WriteLine($"  Created (UTC): {run.CreatedUtc:yyyy-MM-dd HH:mm:ss}");
+            Console.WriteLine($"  Type/status:   {run.Kind} / {(run.IsComplete ? "Complete" : "Incomplete")}");
+            Console.WriteLine($"  Verified:      {run.Verified}");
+            Console.WriteLine($"  Files stored:  {run.Files.Count:N0}");
+            if (run.ParentRunId is not null && runsById.TryGetValue(run.ParentRunId, out var parent))
+            {
+                PrintManifestChanges(run, parent, "  ");
+            }
+            else if (run.Kind == BackupKind.Full)
+            {
+                Console.WriteLine("  Parent:        None (Full restore point)");
+            }
+            else
+            {
+                Console.WriteLine($"  Parent:        {run.ParentRunId ?? "Missing"} (not found in repository)");
+            }
+
+            if (run.Issues.Count > 0)
+                Console.WriteLine($"  Source issues: {run.Issues.Count:N0}");
+            Console.WriteLine();
         }
 
         return 0;
@@ -158,11 +219,49 @@ try
         return report.Warnings.Count == 0 && report.StagingRuns.Count == 0 && report.UnreferencedObjectCandidates == 0 ? 0 : 2;
     }
 
-    if (Is(command, "backup"))
+    if (Is(command, "retention-preview"))
     {
-        var kind = args.Length == 3 && Enum.TryParse<BackupKind>(args[2], true, out var parsedKind)
-            ? parsedKind
-            : args.Length == 2 ? BackupKind.Full : (BackupKind?)null;
+        var diagnostics = new RepositoryDiagnostics();
+        var preview = await diagnostics.PreviewRetentionAsync(repository, cancellationToken: cancellation.Token);
+        Console.WriteLine($"Retention preview for {repository.RootPath}");
+        Console.WriteLine($"Policy: keep the {preview.KeepFullSets} newest verified, complete Full set(s), with all dependent runs.");
+        if (preview.AvailableBytes is long availableBytes)
+            Console.WriteLine($"Available repository space: {FormatBytes(availableBytes)}");
+        else
+            Console.WriteLine($"Available repository space: unavailable ({preview.AvailableSpaceError})");
+
+        if (preview.Sets.Count == 0)
+        {
+            Console.WriteLine("No verified, complete Full sets were found; no runs are retention candidates.");
+        }
+        else
+        {
+            foreach (var set in preview.Sets)
+            {
+                var disposition = set.WouldRetain ? "KEEP" : "CANDIDATE";
+                Console.WriteLine($"{disposition}: {set.FullRunId} ({set.CreatedUtc:yyyy-MM-dd HH:mm:ss} UTC), " +
+                    $"{set.RunCount:N0} run(s), {FormatBytes(set.LogicalFileBytes)} logical file data");
+            }
+        }
+
+        if (preview.ProtectedRuns.Count > 0)
+        {
+            Console.WriteLine($"Protected runs not assigned to a verified Full set: {preview.ProtectedRuns.Count:N0}");
+            foreach (var run in preview.ProtectedRuns)
+                Console.WriteLine($"  {run.RunId} ({run.Kind}, {run.CreatedUtc:yyyy-MM-dd HH:mm:ss} UTC)");
+        }
+        Console.WriteLine("Logical file data can count shared content more than once and is not an estimate of reclaimable disk space.");
+        Console.WriteLine("Preview only: no runs or objects were changed or deleted.");
+        return 0;
+    }
+
+    if (Is(command, "backup") || Is(command, "scheduled-run"))
+    {
+        var kind = Is(command, "scheduled-run")
+            ? scheduledKind
+            : args.Length == 3 && Enum.TryParse<BackupKind>(args[2], true, out var parsedKind)
+                ? parsedKind
+                : args.Length == 2 ? BackupKind.Full : (BackupKind?)null;
         if (kind is null)
         {
             Console.Error.WriteLine("Backup type must be Full, Differential, or Incremental.");
@@ -192,6 +291,18 @@ try
         Console.WriteLine();
         Console.WriteLine($"Run: {manifest.RunId}");
         Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
+        if (manifest.ParentRunId is not null)
+        {
+            try
+            {
+                var parentManifest = await repository.ReadManifestAsync(manifest.ParentRunId, cancellation.Token);
+                PrintManifestChanges(manifest, parentManifest);
+            }
+            catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidDataException or InvalidOperationException)
+            {
+                Console.WriteLine($"Manifest changes since parent: unavailable ({exception.Message})");
+            }
+        }
         Console.WriteLine($"Verified: {manifest.Verified}");
         Console.WriteLine($"Complete: {manifest.IsComplete}");
         Console.WriteLine($"Repository: {repository.RootPath}");
@@ -262,8 +373,156 @@ static async Task TryLogBackupEventAsync(
     }
 }
 
+static async Task<int> InstallScheduleAsync(
+    BackupConfiguration configuration,
+    string configurationPath,
+    string dailyTime,
+    CancellationToken cancellationToken)
+{
+    if (!OperatingSystem.IsWindows())
+    {
+        Console.Error.WriteLine("Windows Task Scheduler is available only on Windows.");
+        return 1;
+    }
+
+    var processPath = Environment.ProcessPath;
+    var assemblyPath = Assembly.GetEntryAssembly()?.Location;
+    if (string.IsNullOrWhiteSpace(processPath) || string.IsNullOrWhiteSpace(assemblyPath))
+    {
+        Console.Error.WriteLine("Could not determine the running CLI paths needed to create a scheduled task.");
+        return 1;
+    }
+
+    var action = QuoteCommandArgument(processPath);
+    if (string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
+        action += " " + QuoteCommandArgument(assemblyPath);
+    action += $" scheduled-run {QuoteCommandArgument(Path.GetFullPath(configurationPath))}";
+
+    var taskPrefix = $"HomeFileBackup-{configuration.MachineId}";
+    var dailyResult = await RunSchtasksAsync(
+        ["/Create", "/SC", "DAILY", "/ST", dailyTime, "/TN", $"{taskPrefix}-Daily", "/TR", action, "/F", "/IT"],
+        cancellationToken);
+    if (dailyResult != 0)
+        return dailyResult;
+
+    var logonResult = await RunSchtasksAsync(
+        ["/Create", "/SC", "ONLOGON", "/TN", $"{taskPrefix}-OnLogon", "/TR", action, "/F", "/IT"],
+        cancellationToken);
+    if (logonResult != 0)
+    {
+        Console.Error.WriteLine("The daily task was installed, but the sign-in catch-up task was not.");
+        return logonResult;
+    }
+
+    Console.WriteLine($"Installed daily {dailyTime} and sign-in catch-up tasks for {configuration.MachineId}.");
+    Console.WriteLine("The schedule runs only while this Windows user is signed in and the PC is available.");
+    return 0;
+}
+
+static async Task<int> RemoveScheduleAsync(BackupConfiguration configuration, CancellationToken cancellationToken)
+{
+    if (!OperatingSystem.IsWindows())
+    {
+        Console.Error.WriteLine("Windows Task Scheduler is available only on Windows.");
+        return 1;
+    }
+
+    var taskPrefix = $"HomeFileBackup-{configuration.MachineId}";
+    var dailyResult = await RunSchtasksAsync(["/Delete", "/TN", $"{taskPrefix}-Daily", "/F"], cancellationToken);
+    var logonResult = await RunSchtasksAsync(["/Delete", "/TN", $"{taskPrefix}-OnLogon", "/F"], cancellationToken);
+    if (dailyResult == 0 && logonResult == 0)
+        Console.WriteLine($"Removed scheduled tasks for {configuration.MachineId}.");
+    return dailyResult != 0 ? dailyResult : logonResult;
+}
+
+static async Task<int> RunSchtasksAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+{
+    var startInfo = new ProcessStartInfo("schtasks.exe")
+    {
+        UseShellExecute = false,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        CreateNoWindow = true
+    };
+    foreach (var argument in arguments)
+        startInfo.ArgumentList.Add(argument);
+
+    using var process = new Process { StartInfo = startInfo };
+    try
+    {
+        if (!process.Start())
+            throw new InvalidOperationException("Could not start Windows Task Scheduler.");
+    }
+    catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
+    {
+        Console.Error.WriteLine($"Could not start Windows Task Scheduler: {exception.Message}");
+        return 1;
+    }
+
+    var outputTask = process.StandardOutput.ReadToEndAsync();
+    var errorTask = process.StandardError.ReadToEndAsync();
+    await process.WaitForExitAsync(cancellationToken);
+    var output = await outputTask;
+    var error = await errorTask;
+    if (!string.IsNullOrWhiteSpace(output))
+        Console.WriteLine(output.Trim());
+    if (!string.IsNullOrWhiteSpace(error))
+        Console.Error.WriteLine(error.Trim());
+    return process.ExitCode;
+}
+
+static string QuoteCommandArgument(string value) =>
+    $"\"{value}\"";
+
 static string FormatElapsed(TimeSpan elapsed) =>
     $"{(long)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+
+static string FormatBytes(long bytes) => $"{bytes / (1024d * 1024d * 1024d):N2} GiB ({bytes:N0} bytes)";
+
+static void PrintManifestChanges(BackupManifest manifest, BackupManifest parentManifest, string indent = "")
+{
+    var changes = GetManifestChanges(manifest, parentManifest);
+    Console.WriteLine($"{indent}Manifest changes since parent ({parentManifest.RunId}):");
+    Console.WriteLine($"{indent}  Added: {changes.Added:N0}");
+    Console.WriteLine($"{indent}  Removed: {changes.Removed:N0}");
+    Console.WriteLine($"{indent}  Content changed: {changes.ContentChanged:N0}");
+    Console.WriteLine($"{indent}  Unchanged: {changes.Unchanged:N0}");
+    if (!manifest.IsComplete)
+    {
+        Console.WriteLine($"{indent}  Note: this run is incomplete; removed paths can include files omitted because of source issues.");
+    }
+}
+
+static (int Added, int Removed, int ContentChanged, int Unchanged) GetManifestChanges(
+    BackupManifest manifest, BackupManifest parentManifest)
+{
+    var parentFiles = parentManifest.Files.ToDictionary(GetManifestFileKey, StringComparer.OrdinalIgnoreCase);
+    var currentFiles = manifest.Files.ToDictionary(GetManifestFileKey, StringComparer.OrdinalIgnoreCase);
+    var added = 0;
+    var changed = 0;
+    var unchanged = 0;
+
+    foreach (var (key, file) in currentFiles)
+    {
+        if (!parentFiles.TryGetValue(key, out var parentFile))
+        {
+            added++;
+        }
+        else if (!string.Equals(file.Sha256, parentFile.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            changed++;
+        }
+        else
+        {
+            unchanged++;
+        }
+    }
+
+    var removed = parentFiles.Keys.Count(key => !currentFiles.ContainsKey(key));
+    return (added, removed, changed, unchanged);
+}
+
+static string GetManifestFileKey(ManifestFile file) => $"{file.SourceId}\0{file.RelativePath}";
 
 static void PrintUsage()
 {
@@ -278,6 +537,11 @@ static void PrintUsage()
     Console.WriteLine("  HomeFileBackup.Cli restore <config-file> <run-id> <empty-destination>");
     Console.WriteLine("  HomeFileBackup.Cli verify <config-file>");
     Console.WriteLine("  HomeFileBackup.Cli recover <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli retention-preview <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli schedule-preview <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli scheduled-run <config-file>");
+    Console.WriteLine("  HomeFileBackup.Cli schedule-install <config-file> [HH:mm]");
+    Console.WriteLine("  HomeFileBackup.Cli schedule-remove <config-file>");
 }
 
 static void PrintRepositoryIssues(IReadOnlyList<RepositoryDiagnosticIssue> issues)
