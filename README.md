@@ -8,6 +8,19 @@ A C#/.NET 10 Windows file backup prototype, developed in VS Code with the .NET C
 dotnet build HomeFileBackup.sln
 ```
 
+## Install a release
+
+Download `HomeFileBackup-win-x64.zip` from the [GitHub Releases page](https://github.com/gerritv/PC-Backup/releases), extract it to a folder, and run `HomeFileBackup.Gui.exe`. The package is self-contained and does not require a separate .NET installation. It currently targets 64-bit Windows.
+
+To publish a release, create and push a version tag from the commit you want to ship. GitHub Actions builds the GUI and publishes the zip as a release asset:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Replace `v1.0.0` with the next version. The action uses the tag as the release version and generates release notes from GitHub's commit history. After downloading the release, follow the configuration instructions below to set up each PC's repository and source folders.
+
 ## Configure
 
 ```powershell

@@ -1,0 +1,43 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish self-contained Windows GUI
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          dotnet publish src/HomeFileBackup.Gui/HomeFileBackup.Gui.csproj `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            "-p:Version=$version" `
+            --output publish/HomeFileBackup-win-x64
+
+      - name: Package release zip
+        shell: pwsh
+        run: Compress-Archive -Path publish/HomeFileBackup-win-x64/* -DestinationPath publish/HomeFileBackup-win-x64.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "publish/HomeFileBackup-win-x64.zip" --generate-notes --title "${{ github.ref_name }}"
