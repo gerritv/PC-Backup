@@ -85,6 +85,9 @@ if (Is(command, "scan-config") && args.Length != 2 ||
 }
 
 var cancellation = new CancellationTokenSource();
+BackupConfiguration? activeConfiguration = null;
+var isScheduledInvocation = Is(command, "scheduled-run");
+BackupKind? scheduledEmailKind = null;
 Console.CancelKeyPress += (_, eventArgs) =>
 {
     eventArgs.Cancel = true;
@@ -99,6 +102,7 @@ try
     }
 
     var configuration = await BackupConfigurationStore.LoadAsync(args[1], cancellation.Token);
+    activeConfiguration = configuration;
     var repository = new BackupRepository(configuration);
     BackupKind? scheduledKind = null;
 
@@ -106,7 +110,10 @@ try
     {
         if (!Directory.Exists(repository.RootPath))
         {
-            Console.Error.WriteLine($"Schedule cannot be calculated because the repository is unavailable: {repository.RootPath}");
+            var message = $"Schedule cannot be calculated because the repository is unavailable: {repository.RootPath}";
+            Console.Error.WriteLine(message);
+            if (isScheduledInvocation)
+                throw new IOException(message);
             return 2;
         }
 
@@ -115,6 +122,7 @@ try
         Console.WriteLine($"Schedule decision: {decision.Kind?.ToString() ?? "No backup"}");
         Console.WriteLine(decision.Reason);
         scheduledKind = decision.Kind;
+        scheduledEmailKind = scheduledKind;
         if (Is(command, "schedule-preview") || scheduledKind is null)
             return 0;
     }
@@ -267,6 +275,8 @@ try
             Console.Error.WriteLine("Backup type must be Full, Differential, or Incremental.");
             return 1;
         }
+        if (isScheduledInvocation)
+            scheduledEmailKind = kind;
         var engine = new FullBackupEngine();
         var eventLog = new BackupEventLog();
         string? runId = null;
@@ -307,12 +317,21 @@ try
         Console.WriteLine($"Complete: {manifest.IsComplete}");
         Console.WriteLine($"Repository: {repository.RootPath}");
         PrintRunIssues(manifest.Issues);
-        if (!manifest.IsComplete)
+        if (!manifest.IsComplete || !manifest.Verified)
         {
             await TryLogBackupEventAsync(eventLog, manifest.RunId, "Failed", kind.Value, repository.RootPath,
-                $"Run was published with {manifest.Issues.Count:N0} source issue(s) and is incomplete.");
+                $"Run was published with verified={manifest.Verified}, complete={manifest.IsComplete}, and {manifest.Issues.Count:N0} source issue(s).");
+            if (isScheduledInvocation)
+                await TrySendScheduledEmailAsync(configuration, "Failed", kind.Value.ToString(), manifest.RunId,
+                    $"The run was verified={manifest.Verified}, complete={manifest.IsComplete}, with {manifest.Files.Count:N0} files and {manifest.Issues.Count:N0} source issue(s).\n\n" +
+                    string.Join(Environment.NewLine, manifest.Issues.Take(30).Select(issue => $"{issue.Path}: {issue.Message}")));
         }
-        return manifest.IsComplete ? 0 : 2;
+        else if (isScheduledInvocation)
+        {
+            await TrySendScheduledEmailAsync(configuration, "Success", kind.Value.ToString(), manifest.RunId,
+                $"Result: {(manifest.Verified ? "Verified" : "Not verified")} / Complete\nFiles: {manifest.Files.Count:N0}\nSource issues: {manifest.Issues.Count:N0}\nStarted: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}");
+        }
+        return manifest.IsComplete && manifest.Verified ? 0 : 2;
     }
 
     if (Is(command, "restore"))
@@ -336,6 +355,9 @@ try
 }
 catch (OperationCanceledException)
 {
+    if (isScheduledInvocation && activeConfiguration is not null)
+        await TrySendScheduledEmailAsync(activeConfiguration, "Failed", scheduledEmailKind?.ToString() ?? "Unknown",
+            "unknown", "Scheduled backup was cancelled before completion.");
     Console.WriteLine();
     Console.WriteLine("Operation cancelled. Completed backup runs and existing restore files were left intact.");
     return 130;
@@ -343,6 +365,16 @@ catch (OperationCanceledException)
 catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidDataException or InvalidOperationException or JsonException)
 {
     Console.Error.WriteLine($"Operation failed: {exception.Message}");
+    if (isScheduledInvocation && activeConfiguration is not null)
+        await TrySendScheduledEmailAsync(activeConfiguration, "Failed", scheduledEmailKind?.ToString() ?? "Unknown",
+            "unknown", exception.Message);
+    return 1;
+}
+catch (Exception exception) when (isScheduledInvocation && activeConfiguration is not null)
+{
+    Console.Error.WriteLine($"Scheduled backup failed: {exception.Message}");
+    await TrySendScheduledEmailAsync(activeConfiguration, "Failed", scheduledEmailKind?.ToString() ?? "Unknown",
+        "unknown", exception.Message);
     return 1;
 }
 
@@ -370,6 +402,25 @@ static async Task TryLogBackupEventAsync(
     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
     {
         Console.Error.WriteLine($"Could not write the backup event log: {exception.Message}");
+    }
+}
+
+static async Task TrySendScheduledEmailAsync(
+    BackupConfiguration configuration,
+    string status,
+    string backupType,
+    string runId,
+    string details)
+{
+    try
+    {
+        await new BackupEmailNotifier().SendRunResultAsync(configuration, status, backupType, runId, details);
+        if (configuration.EmailNotification is { Enabled: true })
+            Console.Error.WriteLine($"Sent scheduled backup {status.ToLowerInvariant()} email.");
+    }
+    catch (Exception exception)
+    {
+        Console.Error.WriteLine($"Could not send scheduled backup email: {exception.Message}");
     }
 }
 

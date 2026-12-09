@@ -1,0 +1,60 @@
+<Window x:Class="HomeFileBackup.Gui.RestoreWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:HomeFileBackup.Gui"
+        Title="Restore backup" Height="720" Width="900" MinHeight="560" MinWidth="700"
+        WindowStartupLocation="CenterOwner" Background="#F4F7FB">
+    <Window.Resources>
+        <HierarchicalDataTemplate DataType="{x:Type local:RestoreTreeNode}" ItemsSource="{Binding Children}">
+            <CheckBox Content="{Binding Name}" IsThreeState="True"
+                      IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+        </HierarchicalDataTemplate>
+    </Window.Resources>
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="Restore from backup" FontSize="23" FontWeight="SemiBold" Foreground="#0F172A"/>
+            <TextBlock x:Name="RunSummaryText" Foreground="#475569" Margin="0,3,0,0"/>
+            <TextBlock x:Name="IncompleteWarningText" Foreground="#B45309" TextWrapping="Wrap" Margin="0,7,0,0"/>
+        </StackPanel>
+        <GroupBox Grid.Row="1" Header="Restore scope" Padding="10" Background="White">
+            <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
+                    <RadioButton x:Name="FullRestoreRadio" Content="Full backup" IsChecked="True" Checked="RestoreScope_Changed" Margin="0,0,18,0"/>
+                    <RadioButton x:Name="SelectedRestoreRadio" Content="Selected files or folders" Checked="RestoreScope_Changed"/>
+                </StackPanel>
+                <TreeView x:Name="RestoreTree" Grid.Row="1" IsEnabled="False" ItemsSource="{Binding RestoreRoots}"
+                          VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling"
+                          ScrollViewer.CanContentScroll="True"/>
+            </Grid>
+        </GroupBox>
+        <GroupBox Grid.Row="2" Header="Destination" Padding="10" Background="White" Margin="0,10,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="DestinationText" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <Button Grid.Column="1" Content="Browse…" Click="BrowseDestination_Click"/>
+            </Grid>
+        </GroupBox>
+        <StackPanel Grid.Row="3" Margin="2,9,0,0">
+            <CheckBox x:Name="OverwriteExistingCheck" Content="Overwrite existing files at matching paths"/>
+            <TextBlock Text="When unchecked, the restore stops before copying if any selected file already exists. Unrelated files at the destination are left alone."
+                       Foreground="#64748B" TextWrapping="Wrap" Margin="0,3,0,0"/>
+            <ProgressBar x:Name="RestoreProgressBar" Height="7" Minimum="0" Maximum="100" Margin="0,10,0,0"/>
+            <TextBlock x:Name="RestoreStatusText" Text="Choose a destination folder." Foreground="#475569" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+        <DockPanel Grid.Row="4" Margin="0,12,0,0">
+            <Button x:Name="CloseButton" DockPanel.Dock="Right" Content="Close" Click="Close_Click"/>
+            <Button x:Name="RestoreButton" DockPanel.Dock="Right" Content="Restore" Background="#2563EB" Foreground="White"
+                    FontWeight="SemiBold" Click="Restore_Click" Margin="0,0,8,0"/>
+            <Button x:Name="CancelRestoreButton" DockPanel.Dock="Right" Content="Cancel restore" IsEnabled="False"
+                    Click="CancelRestore_Click" Margin="0,0,8,0"/>
+        </DockPanel>
+    </Grid>
+</Window>

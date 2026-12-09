@@ -16,6 +16,7 @@ public sealed class FullBackupEngine
         ArgumentNullException.ThrowIfNull(configuration);
         if (!Enum.IsDefined(kind))
             throw new ArgumentOutOfRangeException(nameof(kind));
+        var startedUtc = DateTimeOffset.UtcNow;
         var runId = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
         runIdCreated?.Invoke(runId);
         var repository = new BackupRepository(configuration);
@@ -246,6 +247,7 @@ public sealed class FullBackupEngine
                 Kind = kind,
                 ParentRunId = parentRunId,
                 BaseRunId = baseRunId,
+                StartedUtc = startedUtc,
                 CreatedUtc = DateTimeOffset.UtcNow,
                 Verified = true,
                 IsComplete = issues.All(issue => issue.Kind == ScanIssueKind.ReparsePointSkipped),

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 namespace HomeFileBackup.Core;
 
 public sealed record RestoreResult(string RunId, string DestinationPath, int FilesRestored, long BytesRestored, TimeSpan Elapsed);
+public sealed record RestoreSelection(string SourceId, string RelativePath, bool IsDirectory);
 
 public sealed class RestoreEngine
 {
@@ -14,7 +15,9 @@ public sealed class RestoreEngine
         string runId,
         string destinationPath,
         Action<BackupProgress>? reportProgress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<RestoreSelection>? selection = null,
+        bool overwriteExisting = false)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         if (!BackupConfigurationStore.IsSafeSegment(runId))
@@ -36,10 +39,10 @@ public sealed class RestoreEngine
         }
 
         var destination = Path.GetFullPath(destinationPath);
+        var destinationWithSeparator = destination.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         foreach (var source in configuration.Sources)
         {
             var sourcePath = Path.GetFullPath(source.Path).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            var destinationWithSeparator = destination.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             if (string.Equals(destination, source.Path, StringComparison.OrdinalIgnoreCase) ||
                 destinationWithSeparator.StartsWith(sourcePath, StringComparison.OrdinalIgnoreCase) ||
                 sourcePath.StartsWith(destinationWithSeparator, StringComparison.OrdinalIgnoreCase))
@@ -50,17 +53,15 @@ public sealed class RestoreEngine
         var fullRepositoryRoot = Path.GetFullPath(repository.RootPath)
             .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         if (destination.StartsWith(fullRepositoryRoot, StringComparison.OrdinalIgnoreCase) ||
+            fullRepositoryRoot.StartsWith(destinationWithSeparator, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(destination, repository.RootPath, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("Restore destination cannot be inside the backup repository.");
         }
 
-        if (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any())
-        {
-            throw new IOException("Restore destination must be empty so existing files are not overwritten.");
-        }
+        if (File.Exists(destination))
+            throw new IOException("Restore destination is a file; choose a folder.");
 
-        Directory.CreateDirectory(destination);
         var sourceIds = manifest.Sources.Select(source => source.SourceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (manifest.Files.Any(file => !sourceIds.Contains(file.SourceId) || file.Length < 0))
         {
@@ -68,23 +69,53 @@ public sealed class RestoreEngine
         }
 
         var sourceFolders = CreateSourceFolderNames(manifest.Sources);
-        var stopwatch = Stopwatch.StartNew();
-        var filesRestored = 0;
-        long bytesRestored = 0;
-        var totalBytes = manifest.Files.Sum(file => file.Length);
+        if (selection is not null && selection.Any(item => !sourceIds.Contains(item.SourceId)))
+            throw new InvalidDataException("Restore selection references an unknown source ID.");
 
-        foreach (var file in manifest.Files)
+        var selectedFiles = SelectFiles(manifest.Files, selection);
+        if (selectedFiles.Count == 0)
+            throw new InvalidOperationException("The selected restore scope contains no files.");
+
+        var targets = new List<(ManifestFile File, string Target, string ObjectPath)>(selectedFiles.Count);
+        var distinctTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in selectedFiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var sourceRoot = Path.Combine(destination, sourceFolders[file.SourceId]);
             var target = GetContainedPath(sourceRoot, file.RelativePath);
+            if (!distinctTargets.Add(target))
+                throw new InvalidDataException($"Manifest contains duplicate destination paths: {target}");
+
             var objectPath = repository.GetObjectPath(file.Sha256);
             var expectedRelativeObject = Path.GetRelativePath(repository.RootPath, objectPath).Replace('\\', '/');
             if (!string.Equals(expectedRelativeObject, file.ObjectPath, StringComparison.OrdinalIgnoreCase))
-            {
                 throw new InvalidDataException($"Manifest object path does not match the content hash for {file.RelativePath}.");
+
+            if (Directory.Exists(target))
+                throw new IOException($"A folder already exists where a restored file should go: {target}");
+            if (!overwriteExisting && File.Exists(target))
+                throw new IOException($"Restore would overwrite an existing file. Enable overwrite or choose another destination: {target}");
+
+            var ancestor = Path.GetDirectoryName(target);
+            while (!string.IsNullOrEmpty(ancestor) &&
+                   ancestor.StartsWith(destinationWithSeparator, StringComparison.OrdinalIgnoreCase))
+            {
+                if (File.Exists(ancestor))
+                    throw new IOException($"A file blocks the restore path: {ancestor}");
+                ancestor = Path.GetDirectoryName(ancestor);
             }
 
+            targets.Add((file, target, objectPath));
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        var filesRestored = 0;
+        long bytesRestored = 0;
+        var totalBytes = selectedFiles.Sum(file => file.Length);
+
+        foreach (var (file, target, objectPath) in targets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             var temporaryTarget = target + $".{Guid.NewGuid():N}.restore-tmp";
             try
@@ -117,7 +148,7 @@ public sealed class RestoreEngine
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                File.Move(temporaryTarget, target, overwrite: false);
+                File.Move(temporaryTarget, target, overwrite: overwriteExisting);
                 File.SetLastWriteTimeUtc(target, file.LastWriteTimeUtc.UtcDateTime);
                 var preservedAttributes = file.Attributes &
                     (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System | FileAttributes.Archive);
@@ -129,7 +160,7 @@ public sealed class RestoreEngine
                 filesRestored++;
                 bytesRestored += fileBytes;
                 reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Restoring, target,
-                    filesRestored, manifest.Files.Count, bytesRestored, totalBytes, stopwatch.Elapsed));
+                    filesRestored, selectedFiles.Count, bytesRestored, totalBytes, stopwatch.Elapsed));
             }
             finally
             {
@@ -142,6 +173,58 @@ public sealed class RestoreEngine
 
         stopwatch.Stop();
         return new RestoreResult(runId, destination, filesRestored, bytesRestored, stopwatch.Elapsed);
+    }
+
+    private static List<ManifestFile> SelectFiles(
+        IReadOnlyList<ManifestFile> files,
+        IReadOnlyCollection<RestoreSelection>? selection)
+    {
+        if (selection is null)
+            return files.ToList();
+        if (selection.Count == 0)
+            return [];
+
+        var selectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var selectedDirectories = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in selection)
+        {
+            if (!BackupConfigurationStore.IsSafeSegment(item.SourceId))
+                throw new InvalidDataException("Restore selection contains an invalid source ID.");
+
+            var path = item.RelativePath.Replace('\\', '/').TrimEnd('/');
+            if (path.Length > 0)
+                _ = GetContainedPath(Path.GetTempPath(), path);
+            if (!item.IsDirectory)
+            {
+                selectedFiles.Add($"{item.SourceId}\0{path}");
+                continue;
+            }
+
+            if (!selectedDirectories.TryGetValue(item.SourceId, out var directories))
+                selectedDirectories[item.SourceId] = directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            directories.Add(path);
+        }
+
+        return files.Where(file =>
+        {
+            var key = $"{file.SourceId}\0{file.RelativePath.Replace('\\', '/')}";
+            if (selectedFiles.Contains(key))
+                return true;
+            if (!selectedDirectories.TryGetValue(file.SourceId, out var directories))
+                return false;
+
+            var relative = file.RelativePath.Replace('\\', '/');
+            if (directories.Contains(""))
+                return true;
+            var separator = relative.IndexOf('/');
+            while (separator >= 0)
+            {
+                if (directories.Contains(relative[..separator]))
+                    return true;
+                separator = relative.IndexOf('/', separator + 1);
+            }
+            return false;
+        }).ToList();
     }
 
     private static Dictionary<string, string> CreateSourceFolderNames(IReadOnlyList<ManifestSource> sources)

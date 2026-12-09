@@ -2,9 +2,17 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:HomeFileBackup.Gui"
-        Title="Home File Backup — Source Selection" Height="760" Width="1120"
-        MinHeight="620" MinWidth="900" WindowStartupLocation="CenterScreen" Loaded="Window_Loaded">
+        Title="Home File Backup" Height="820" Width="1220"
+        MinHeight="680" MinWidth="980" WindowStartupLocation="CenterScreen" Loaded="Window_Loaded">
     <Window.Resources>
+        <SolidColorBrush x:Key="Accent" Color="#2563EB" />
+        <SolidColorBrush x:Key="Canvas" Color="#F4F7FB" />
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="14,8" />
+            <Setter Property="Margin" Value="0,0,8,0" />
+            <Setter Property="MinHeight" Value="34" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
         <HierarchicalDataTemplate DataType="{x:Type local:FolderNode}" ItemsSource="{Binding Children}">
             <CheckBox Content="{Binding DisplayName}" IsThreeState="True"
                       IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
@@ -15,82 +23,119 @@
             <EventSetter Event="Expanded" Handler="FolderNode_Expanded" />
         </Style>
     </Window.Resources>
-    <Grid Margin="20">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-
-        <DockPanel Grid.Row="0" LastChildFill="True" Margin="0,0,0,14">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <Button Content="Open configuration…" Click="OpenConfiguration_Click" />
-                <Button Content="Save configuration" Click="SaveConfiguration_Click" IsDefault="True" />
-            </StackPanel>
-            <StackPanel>
-                <TextBlock Text="Choose what to back up" FontSize="24" FontWeight="SemiBold" />
-                <TextBlock x:Name="ConfigurationPathText" Foreground="#666" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
-            </StackPanel>
-        </DockPanel>
-
-        <Border Grid.Row="1" Background="#F3F6FA" CornerRadius="6" Padding="12" Margin="0,0,0,14">
-            <DockPanel LastChildFill="True">
-                <CheckBox x:Name="SkipThumbsDbCheck" DockPanel.Dock="Right" Content="Skip Thumbs.db" IsChecked="True"
-                          VerticalAlignment="Center" Margin="14,0,2,0" Checked="SkipThumbsDb_Changed" Unchecked="SkipThumbsDb_Changed" />
-                <TextBlock TextWrapping="Wrap">
-                    Select folders in the tree. Expand your user profile to find hidden locations such as AppData. The right side lists the exact source folders and any exclusions.
-                </TextBlock>
+    <Grid Background="{StaticResource Canvas}">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Border Grid.Row="0" Background="White" Padding="22,16" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right">
+                    <TextBlock Text="REPOSITORY" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Right" />
+                    <TextBlock x:Name="RepositoryText" Text="Not loaded" Foreground="#334155" FontSize="12" MaxWidth="510" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="38" Height="38" CornerRadius="10" Background="#DBEAFE" Margin="0,0,12,0">
+                        <TextBlock Text="H" Foreground="#1D4ED8" FontSize="21" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <StackPanel>
+                        <TextBlock Text="Home File Backup" FontSize="21" FontWeight="SemiBold" Foreground="#0F172A" />
+                        <TextBlock x:Name="ConfigurationPathText" FontSize="11" Foreground="#64748B" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </StackPanel>
             </DockPanel>
         </Border>
-
-        <Grid Grid.Row="2">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="1.05*" MinWidth="350" />
-                <ColumnDefinition Width="18" />
-                <ColumnDefinition Width="0.95*" MinWidth="330" />
-            </Grid.ColumnDefinitions>
-            <GroupBox Header="Browse folders" Grid.Column="0" Padding="8">
-                <TreeView x:Name="FolderTree" ItemsSource="{Binding FolderRoots}" BorderThickness="0" />
-            </GroupBox>
-            <GroupBox Header="Source folders" Grid.Column="2" Padding="10">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <ListBox x:Name="SourcesList" ItemsSource="{Binding SourceRows}"
-                             SelectionChanged="SourcesList_SelectionChanged" BorderThickness="0">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <Border BorderBrush="#DDD" BorderThickness="0,0,0,1" Padding="4,8">
-                                    <StackPanel>
-                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding Path}" Foreground="#555" TextWrapping="Wrap" />
-                                        <TextBlock Text="{Binding ExclusionSummary}" Foreground="#805000" Margin="0,3,0,0" TextWrapping="Wrap" />
+        <TabControl Grid.Row="1" Margin="20,16" Background="Transparent" BorderThickness="0">
+            <TabItem Header="Overview" Padding="18,9">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="4,16,4,8">
+                        <TextBlock Text="Your backup at a glance" FontSize="25" FontWeight="SemiBold" Foreground="#0F172A" />
+                        <TextBlock Text="Start a restore point and follow its progress here." Foreground="#64748B" Margin="0,4,0,18" />
+                        <Border Background="White" CornerRadius="12" Padding="20" BorderBrush="#E2E8F0" BorderThickness="1">
+                            <StackPanel>
+                                <DockPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <ComboBox x:Name="BackupKindCombo" Width="150" SelectedIndex="0" VerticalContentAlignment="Center" Margin="0,0,10,0">
+                                            <ComboBoxItem Content="Full"/><ComboBoxItem Content="Differential"/><ComboBoxItem Content="Incremental"/>
+                                        </ComboBox>
+                                        <Button x:Name="StartBackupButton" Content="Start backup" Background="{StaticResource Accent}" Foreground="White" FontWeight="SemiBold" Click="StartBackup_Click" />
+                                        <Button x:Name="CancelBackupButton" Content="Cancel" IsEnabled="False" Click="CancelBackup_Click" />
                                     </StackPanel>
-                                </Border>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,10,0,8">
-                        <Button Content="Add folder by path…" Click="AddPath_Click" />
-                        <Button Content="Remove selected" Click="RemoveSource_Click" />
+                                    <StackPanel>
+                                        <TextBlock Text="BACKUP RUN" FontSize="10" FontWeight="Bold" Foreground="#64748B" />
+                                        <TextBlock x:Name="RunStatusText" Text="Ready" FontSize="19" FontWeight="SemiBold" Foreground="#0F172A" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <ProgressBar x:Name="RunProgressBar" Height="8" Margin="0,18,0,8" Minimum="0" Maximum="100" />
+                                <TextBlock x:Name="RunDetailText" Text="Choose a backup type to begin." Foreground="#475569" TextTrimming="CharacterEllipsis" />
+                                <Grid Margin="0,18,0,0">
+                                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0"><TextBlock Text="START TIME" FontSize="10" FontWeight="Bold" Foreground="#64748B"/><TextBlock x:Name="StartTimeText" Text="—" FontWeight="SemiBold" Margin="0,3,0,0"/></StackPanel>
+                                    <StackPanel Grid.Column="1"><TextBlock Text="LAST RUN" FontSize="10" FontWeight="Bold" Foreground="#64748B"/><TextBlock x:Name="LastRunText" Text="No run history loaded" FontWeight="SemiBold" Margin="0,3,0,0"/></StackPanel>
+                                    <StackPanel Grid.Column="2"><TextBlock Text="SOURCE FOLDERS" FontSize="10" FontWeight="Bold" Foreground="#64748B"/><TextBlock x:Name="SourceCountText" Text="—" FontWeight="SemiBold" Margin="0,3,0,0"/></StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="#EFF6FF" CornerRadius="10" Padding="16" Margin="0,14,0,0">
+                            <DockPanel><TextBlock Text="●" Foreground="#2563EB" FontSize="16" Margin="0,0,10,0"/><StackPanel><TextBlock Text="Before the first Full" FontWeight="SemiBold" Foreground="#1E3A8A"/><TextBlock Text="Confirm the selected folders and repository in Sources and Settings. A Full run can take hours for a large collection." TextWrapping="Wrap" Foreground="#1E40AF" Margin="0,2,0,0"/></StackPanel></DockPanel>
+                        </Border>
                     </StackPanel>
-                    <StackPanel Grid.Row="2">
-                        <TextBlock Text="Exclusions for selected source (one pattern per line)" FontWeight="SemiBold" />
-                        <TextBox x:Name="ExclusionsText" AcceptsReturn="True" MinHeight="76" MaxHeight="110"
-                                 VerticalScrollBarVisibility="Auto" TextWrapping="Wrap" IsEnabled="False" />
-                        <Button Content="Apply exclusions" Click="ApplyExclusions_Click" HorizontalAlignment="Left" Margin="0,7,0,0" IsEnabled="False" x:Name="ApplyExclusionsButton" />
-                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Sources" Padding="18,9">
+                <Grid Margin="4,14,4,4">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,12">
+                        <CheckBox x:Name="SkipThumbsDbCheck" DockPanel.Dock="Right" Content="Skip Thumbs.db" IsChecked="True" VerticalAlignment="Center" Margin="14,0,2,0" Checked="SkipThumbsDb_Changed" Unchecked="SkipThumbsDb_Changed" />
+                        <StackPanel><TextBlock Text="Choose what to back up" FontSize="23" FontWeight="SemiBold"/><TextBlock Text="Select folders, then review the exact roots and exclusions." Foreground="#64748B" Margin="0,3,0,0"/></StackPanel>
+                    </DockPanel>
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="1.05*" MinWidth="350"/><ColumnDefinition Width="18"/><ColumnDefinition Width="0.95*" MinWidth="330"/></Grid.ColumnDefinitions>
+                        <GroupBox Header="Browse folders" Grid.Column="0" Padding="8" Background="White"><TreeView x:Name="FolderTree" ItemsSource="{Binding FolderRoots}" BorderThickness="0"/></GroupBox>
+                        <GroupBox Header="Selected source folders" Grid.Column="2" Padding="10" Background="White">
+                            <Grid><Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                <ListBox x:Name="SourcesList" ItemsSource="{Binding SourceRows}" SelectionChanged="SourcesList_SelectionChanged" BorderThickness="0"><ListBox.ItemTemplate><DataTemplate><Border BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="4,8"><StackPanel><TextBlock Text="{Binding Name}" FontWeight="SemiBold"/><TextBlock Text="{Binding Path}" Foreground="#475569" TextWrapping="Wrap"/><TextBlock Text="{Binding ExclusionSummary}" Foreground="#805000" Margin="0,3,0,0" TextWrapping="Wrap"/></StackPanel></Border></DataTemplate></ListBox.ItemTemplate></ListBox>
+                                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,10,0,8"><Button Content="Add folder by path…" Click="AddPath_Click"/><Button Content="Remove selected" Click="RemoveSource_Click"/></StackPanel>
+                                <StackPanel Grid.Row="2"><TextBlock Text="Exclusions for selected source (one pattern per line)" FontWeight="SemiBold"/><TextBox x:Name="ExclusionsText" AcceptsReturn="True" MinHeight="68" MaxHeight="100" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap" IsEnabled="False"/><Button x:Name="ApplyExclusionsButton" Content="Apply exclusions" Click="ApplyExclusions_Click" HorizontalAlignment="Left" Margin="0,7,0,0" IsEnabled="False"/></StackPanel>
+                            </Grid>
+                        </GroupBox>
+                    </Grid>
+                    <DockPanel Grid.Row="2" Margin="0,10,0,0"><TextBlock Text="Reparse points" FontWeight="SemiBold"/><TextBlock Text="  Not followed (safe default; follow support is not available yet)." Foreground="#64748B"/><Button DockPanel.Dock="Right" Content="Save sources" Click="SaveConfiguration_Click"/></DockPanel>
                 </Grid>
-            </GroupBox>
-        </Grid>
-
-        <DockPanel Grid.Row="3" Margin="0,14,0,0">
-            <TextBlock x:Name="StatusText" VerticalAlignment="Center" Foreground="#555" TextWrapping="Wrap" />
-            <TextBlock DockPanel.Dock="Right" x:Name="RepositoryText" VerticalAlignment="Center" Foreground="#666" Margin="12,0,0,0" TextTrimming="CharacterEllipsis" />
-        </DockPanel>
+            </TabItem>
+            <TabItem Header="History" Padding="18,9">
+                <Grid Margin="4,14,4,4"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="150"/></Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,12"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Content="Refresh history" Click="RefreshHistory_Click"/><Button x:Name="RestoreSelectedButton" Content="Restore selected run…" IsEnabled="False" Click="RestoreSelected_Click"/></StackPanel><StackPanel><TextBlock Text="Run history" FontSize="23" FontWeight="SemiBold"/><TextBlock Text="Select a verified run to inspect it or restore files." Foreground="#64748B" Margin="0,3,0,0"/></StackPanel></DockPanel>
+                    <DataGrid x:Name="HistoryGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" SelectionChanged="History_SelectionChanged" Background="White" BorderBrush="#E2E8F0" HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                        <DataGrid.Columns><DataGridTextColumn Header="Started" Binding="{Binding Started}" Width="180"/><DataGridTextColumn Header="Type" Binding="{Binding Kind}" Width="105"/><DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="115"/><DataGridTextColumn Header="Files" Binding="{Binding FileCount}" Width="90"/><DataGridTextColumn Header="Issues" Binding="{Binding IssueCount}" Width="85"/><DataGridTextColumn Header="Run ID" Binding="{Binding RunId}" Width="*"/></DataGrid.Columns>
+                    </DataGrid>
+                    <Grid Grid.Row="2" Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="0.8*"/></Grid.ColumnDefinitions>
+                        <GroupBox Header="Selected run details" Padding="8"><TextBox x:Name="RunIssuesText" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" BorderThickness="0" Text="Select a run above to view its issue details."/></GroupBox>
+                        <GroupBox Grid.Column="2" Header="Failure and interruption log" Padding="8"><DockPanel><Button DockPanel.Dock="Bottom" Content="Open log location" Click="OpenLog_Click" Margin="0,6,0,0"/><TextBox x:Name="EventLogText" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" BorderThickness="0" Text="No failure events loaded."/></DockPanel></GroupBox>
+                    </Grid>
+                </Grid>
+            </TabItem>
+            <TabItem Header="Settings" Padding="18,9">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="4,14,4,4">
+                    <TextBlock Text="Backup settings" FontSize="23" FontWeight="SemiBold"/><TextBlock Text="Review the destination, notifications, and scheduled start time." Foreground="#64748B" Margin="0,3,0,16"/>
+                    <GroupBox Header="Repository" Padding="16" Background="White"><StackPanel><TextBlock Text="Repository path" FontSize="11" FontWeight="Bold" Foreground="#64748B"/><TextBlock x:Name="RepositoryPathSetting" Text="—" TextWrapping="Wrap" FontSize="15" Margin="0,4,0,0"/><TextBlock Text="The machine-specific backup set is created under this location." Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></GroupBox>
+                    <GroupBox Header="Schedule" Padding="16" Background="White" Margin="0,12,0,0"><StackPanel><TextBlock Text="Daily start time (local)" FontWeight="SemiBold"/><StackPanel Orientation="Horizontal" Margin="0,8,0,0"><TextBox x:Name="ScheduleTimeText" Width="100" Text="02:00" VerticalContentAlignment="Center"/><Button Content="Install schedule" Click="InstallSchedule_Click" Margin="10,0,0,0"/><Button Content="Remove schedule" Click="RemoveSchedule_Click"/></StackPanel><TextBlock Text="Schedule uses the existing Full / Differential / Incremental planner and runs while this Windows user is signed in." Foreground="#64748B" TextWrapping="Wrap" Margin="0,8,0,0"/><TextBlock x:Name="ScheduleStatusText" Foreground="#2563EB" Margin="0,6,0,0"/></StackPanel></GroupBox>
+                    <GroupBox Header="Email reports — Microsoft Outlook" Padding="16" Background="White" Margin="0,12,0,0">
+                        <StackPanel>
+                            <CheckBox x:Name="EmailNotificationsEnabledCheck" Content="Email me after scheduled backup success or failure" Margin="0,0,0,10"/>
+                            <TextBlock Text="Subject" FontWeight="SemiBold"/>
+                            <TextBox x:Name="EmailSubjectText" Text="Home File Backup report" Margin="0,5,0,10" VerticalContentAlignment="Center"/>
+                            <TextBlock Text="Recipients (separate addresses with semicolons)" FontWeight="SemiBold"/>
+                            <TextBox x:Name="EmailRecipientsText" Margin="0,5,0,10" VerticalContentAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="TestEmailButton" Content="Test email" Click="TestEmail_Click"/>
+                                <Button Content="Save email settings" Click="SaveEmailSettings_Click"/>
+                            </StackPanel>
+                            <TextBlock x:Name="EmailAccountStatusText" Foreground="#2563EB" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                            <TextBlock Text="Sends through the default account configured in classic Outlook. Make sure Outlook is signed in and has a default sending account. New Outlook is not supported by this method." Foreground="#64748B" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                        </StackPanel>
+                    </GroupBox>
+                    <GroupBox Header="Advanced data handling" Padding="16" Background="White" Margin="0,12,0,0"><StackPanel><CheckBox Content="Follow user reparse points" IsEnabled="False"/><TextBlock Text="Not available in this release. Reparse points are reported and not traversed." Foreground="#64748B" Margin="0,2,0,10"/><TextBlock Text="NTFS ACL preservation" FontWeight="SemiBold"/><TextBlock Text="Planned for a future release." Foreground="#64748B"/><TextBlock Text="Single-file storage and Direct I/O" FontWeight="SemiBold" Margin="0,10,0,0"/><TextBlock Text="Future performance research; the current object store remains the V1.0 format." Foreground="#64748B" TextWrapping="Wrap"/></StackPanel></GroupBox>
+                </StackPanel></ScrollViewer>
+            </TabItem>
+        </TabControl>
+        <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="20,9"><DockPanel><TextBlock x:Name="StatusText" Text="Ready" Foreground="#475569" TextTrimming="CharacterEllipsis"/><TextBlock DockPanel.Dock="Right" Text="V1.0 preview" Foreground="#94A3B8"/></DockPanel></Border>
     </Grid>
 </Window>

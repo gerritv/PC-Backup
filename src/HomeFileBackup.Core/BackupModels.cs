@@ -17,6 +17,14 @@ public sealed record BackupConfiguration
     public required string MachineId { get; init; }
     public required string RepositoryPath { get; init; }
     public List<SourceDefinition> Sources { get; init; } = [];
+    public BackupEmailNotification? EmailNotification { get; init; }
+}
+
+public sealed record BackupEmailNotification
+{
+    public bool Enabled { get; init; }
+    public string Subject { get; init; } = "Home File Backup report";
+    public List<string> Recipients { get; init; } = [];
 }
 
 public enum BackupKind
@@ -54,6 +62,7 @@ public sealed record BackupManifest
     public required BackupKind Kind { get; init; }
     public string? ParentRunId { get; init; }
     public string? BaseRunId { get; init; }
+    public DateTimeOffset? StartedUtc { get; init; }
     public required DateTimeOffset CreatedUtc { get; init; }
     public bool Verified { get; init; }
     public bool IsComplete { get; init; }

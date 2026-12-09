@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Enumeration;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using HomeFileBackup.Core;
@@ -16,6 +18,8 @@ public partial class MainWindow : Window
     private string? _configurationPath;
     private bool _suppressChanges;
     private bool _dirty;
+    private CancellationTokenSource? _backupCancellation;
+    private readonly ObservableCollection<RunHistoryRow> _history = [];
 
     public MainWindow()
     {
@@ -182,6 +186,14 @@ public partial class MainWindow : Window
             {
                 ConfigurationPathText.Text = _configurationPath;
                 RepositoryText.Text = $"Repository: {configuration.RepositoryPath}";
+                RepositoryPathSetting.Text = configuration.RepositoryPath;
+                var emailSettings = configuration.EmailNotification;
+                EmailNotificationsEnabledCheck.IsChecked = emailSettings?.Enabled == true;
+                EmailSubjectText.Text = string.IsNullOrWhiteSpace(emailSettings?.Subject)
+                    ? "Home File Backup report" : emailSettings.Subject;
+                EmailRecipientsText.Text = string.Join("; ", emailSettings?.Recipients ?? []);
+                EmailAccountStatusText.Text = "Sends through the default account in classic Outlook.";
+                SourceCountText.Text = _sources.Count.ToString("N0");
                 SkipThumbsDbCheck.IsChecked = _sources.Count > 0 && _sources.All(HasThumbsDbExclusion);
                 RefreshSourceRows();
                 RecalculateTreeStates();
@@ -196,6 +208,8 @@ public partial class MainWindow : Window
             StatusText.Text = broadBinExclusion
                 ? "Configuration loaded. Review the broad ‘bin’ exclusion; it can skip unrelated data."
                 : $"Configuration loaded: {_sources.Count} source folder(s).";
+            await RefreshHistoryAsync();
+            await RefreshEventLogAsync();
         }
         catch (Exception exception) when (IsFileSystemException(exception) || exception is InvalidDataException or System.Text.Json.JsonException)
         {
@@ -228,6 +242,309 @@ public partial class MainWindow : Window
             MessageBox.Show(this, $"Could not save configuration.\n\n{exception.Message}", "Save configuration",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    private BackupEmailNotification ReadEmailSettingsFromUi() => new()
+    {
+        Enabled = EmailNotificationsEnabledCheck.IsChecked == true,
+        Subject = string.IsNullOrWhiteSpace(EmailSubjectText.Text)
+            ? "Home File Backup report" : EmailSubjectText.Text.Trim(),
+        Recipients = EmailRecipientsText.Text
+            .Split([';', ','], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList()
+    };
+
+    private async Task SaveEmailSettingsAsync()
+    {
+        if (_configuration is null || string.IsNullOrWhiteSpace(_configurationPath))
+            throw new InvalidOperationException("Open a backup configuration before changing email settings.");
+        _configuration = _configuration with
+        {
+            Sources = _sources.ToList(),
+            EmailNotification = ReadEmailSettingsFromUi()
+        };
+        await BackupConfigurationStore.SaveReplacingAsync(_configuration, _configurationPath);
+        _dirty = false;
+    }
+
+    private async void SaveEmailSettings_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await SaveEmailSettingsAsync();
+            EmailAccountStatusText.Text = "Email settings saved.";
+        }
+        catch (Exception exception)
+        {
+            EmailAccountStatusText.Text = $"Could not save email settings: {exception.Message}";
+        }
+    }
+
+    private async void TestEmail_Click(object sender, RoutedEventArgs e)
+    {
+        TestEmailButton.IsEnabled = false;
+        try
+        {
+            await SaveEmailSettingsAsync();
+            EmailAccountStatusText.Text = "Sending test email through classic Outlook…";
+            await new BackupEmailNotifier().SendTestEmailAsync(_configuration!.EmailNotification!);
+            EmailAccountStatusText.Text = "Classic Outlook accepted the test email. Check the configured recipient inbox.";
+        }
+        catch (Exception exception)
+        {
+            EmailAccountStatusText.Text = $"Test email failed: {exception.Message}";
+        }
+        finally
+        {
+            TestEmailButton.IsEnabled = true;
+        }
+    }
+
+    private async void StartBackup_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null) return;
+        if (_dirty)
+        {
+            await SaveConfigurationAsync();
+            if (_dirty) return;
+        }
+
+        var kindName = (BackupKindCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Full";
+        if (!Enum.TryParse<BackupKind>(kindName, out var kind)) kind = BackupKind.Full;
+        if (kind != BackupKind.Full)
+        {
+            try
+            {
+                var previousRuns = await new BackupRepository(_configuration).ListRunsAsync();
+                if (!previousRuns.Any(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete))
+                {
+                    MessageBox.Show(this, "A verified, complete Full backup is required before a Differential or Incremental run.",
+                        "Full backup required", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+            }
+            catch (Exception exception) when (IsFileSystemException(exception) || exception is InvalidDataException)
+            {
+                MessageBox.Show(this, exception.Message, "Could not read run history", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+        }
+
+        _backupCancellation = new CancellationTokenSource();
+        StartBackupButton.IsEnabled = false;
+        BackupKindCombo.IsEnabled = false;
+        CancelBackupButton.IsEnabled = true;
+        RunProgressBar.IsIndeterminate = true;
+        RunProgressBar.Value = 0;
+        var started = DateTimeOffset.Now;
+        StartTimeText.Text = started.ToString("g");
+        RunStatusText.Text = $"{kind} backup running";
+        RunDetailText.Text = "Preparing backup…";
+        StatusText.Text = $"{kind} backup started at {started:g}.";
+        string? runId = null;
+        var eventLog = new BackupEventLog();
+        try
+        {
+            var engine = new FullBackupEngine();
+            var lastUiTick = 0L;
+            BackupProgressPhase? lastUiPhase = null;
+            var manifest = await Task.Run(() => engine.CreateAsync(_configuration, kind, progress =>
+            {
+                var tick = Environment.TickCount64;
+                if (lastUiPhase == progress.Phase && tick - lastUiTick < 250) return;
+                lastUiTick = tick;
+                lastUiPhase = progress.Phase;
+                Dispatcher.InvokeAsync(() =>
+                {
+                    RunStatusText.Text = $"{kind} backup · {progress.Phase}";
+                    RunDetailText.Text = $"{progress.FilesProcessed:N0} / {progress.TotalFiles:N0} files   ·   {FormatBytes(progress.BytesProcessed)} / {FormatBytes(progress.TotalBytes)}   ·   {progress.Elapsed:g}\n{progress.CurrentPath}";
+                    RunProgressBar.IsIndeterminate = progress.TotalFiles == 0 || progress.Phase == BackupProgressPhase.Scanning;
+                    if (!RunProgressBar.IsIndeterminate && progress.TotalFiles > 0)
+                        RunProgressBar.Value = Math.Min(100, 100d * progress.FilesProcessed / progress.TotalFiles);
+                });
+            }, _backupCancellation.Token, created => runId = created), _backupCancellation.Token);
+
+            RunProgressBar.IsIndeterminate = false;
+            RunProgressBar.Value = 100;
+            RunStatusText.Text = manifest.IsComplete ? "Backup verified" : "Backup finished with issues";
+            RunDetailText.Text = $"{manifest.Files.Count:N0} files · {manifest.Issues.Count:N0} issue(s) · {DateTimeOffset.Now - started:g}";
+            StatusText.Text = $"{kind} run {manifest.RunId} {(manifest.IsComplete ? "completed and verified" : "verified with source issues")}.";
+        }
+        catch (OperationCanceledException)
+        {
+            RunStatusText.Text = "Backup cancelled";
+            RunDetailText.Text = "The run was cancelled. Staging data is retained for recovery diagnostics.";
+            StatusText.Text = "Backup cancelled; recovery data was left untouched.";
+            await TryLogEventAsync(eventLog, runId, "Cancelled", kind, "The user cancelled the run.");
+        }
+        catch (Exception exception)
+        {
+            RunStatusText.Text = "Backup failed";
+            RunDetailText.Text = exception.Message;
+            StatusText.Text = "Backup failed. See History for the recorded event.";
+            await TryLogEventAsync(eventLog, runId, "Failed", kind, exception.ToString());
+            MessageBox.Show(this, exception.Message, "Backup failed", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _backupCancellation.Dispose();
+            _backupCancellation = null;
+            StartBackupButton.IsEnabled = true;
+            BackupKindCombo.IsEnabled = true;
+            CancelBackupButton.IsEnabled = false;
+            await RefreshHistoryAsync();
+            await RefreshEventLogAsync();
+        }
+    }
+
+    private void CancelBackup_Click(object sender, RoutedEventArgs e) => _backupCancellation?.Cancel();
+
+    private async void RefreshHistory_Click(object sender, RoutedEventArgs e) => await RefreshHistoryAsync();
+
+    private async Task RefreshHistoryAsync()
+    {
+        if (_configuration is null) return;
+        try
+        {
+            var runs = await new BackupRepository(_configuration).ListRunsAsync();
+            _history.Clear();
+            foreach (var run in runs)
+                _history.Add(new RunHistoryRow(run));
+            HistoryGrid.ItemsSource = _history;
+            var latest = runs.FirstOrDefault();
+            LastRunText.Text = latest is null ? "No completed runs" :
+                $"{latest.Kind} · {(latest.StartedUtc ?? latest.CreatedUtc).ToLocalTime():g} · {(latest.IsComplete ? "Complete" : "Issues")}";
+            if (latest is null) StartTimeText.Text = "—";
+            RunIssuesText.Text = "Select a run above to view its issue details.";
+        }
+        catch (Exception exception) when (IsFileSystemException(exception) || exception is InvalidDataException or JsonException)
+        {
+            StatusText.Text = $"Could not load run history: {exception.Message}";
+        }
+    }
+
+    private void History_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (HistoryGrid.SelectedItem is not RunHistoryRow row)
+        {
+            RestoreSelectedButton.IsEnabled = false;
+            return;
+        }
+        var manifest = row.Manifest;
+        RestoreSelectedButton.IsEnabled = manifest.Verified;
+        RunIssuesText.Text = $"Started: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}\nType: {manifest.Kind}\nResult: {(manifest.Verified ? "Verified" : "Not verified")} / {(manifest.IsComplete ? "Complete" : "Incomplete")}\nFiles: {manifest.Files.Count:N0}\nRun ID: {manifest.RunId}\n\n" +
+            (manifest.Issues.Count == 0 ? "No source issues recorded." : string.Join(Environment.NewLine, manifest.Issues.Select(issue => $"[{issue.Kind}] {issue.Path}\n  {issue.Message}")));
+    }
+
+    private void RestoreSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null || HistoryGrid.SelectedItem is not RunHistoryRow row)
+            return;
+        var restoreWindow = new RestoreWindow(_configuration, row.Manifest) { Owner = this };
+        restoreWindow.ShowDialog();
+    }
+
+    private async Task RefreshEventLogAsync()
+    {
+        var path = new BackupEventLog().LogPath;
+        if (!File.Exists(path))
+        {
+            EventLogText.Text = "No failure, cancellation, or interruption events recorded.";
+            return;
+        }
+        try
+        {
+            var lines = await File.ReadAllLinesAsync(path);
+            var entries = lines.Reverse().Select(line =>
+            {
+                try
+                {
+                    var item = JsonSerializer.Deserialize<BackupEventRecord>(line);
+                    return item is null ? null : $"{item.OccurredUtc.ToLocalTime():g} · {item.Status} · {item.BackupType}\n{item.Details}";
+                }
+                catch (JsonException) { return null; }
+            }).Where(item => item is not null).Take(50);
+            EventLogText.Text = string.Join(Environment.NewLine + Environment.NewLine, entries);
+        }
+        catch (Exception exception) when (IsFileSystemException(exception))
+        {
+            EventLogText.Text = $"Could not read the event log: {exception.Message}";
+        }
+    }
+
+    private void OpenLog_Click(object sender, RoutedEventArgs e)
+    {
+        var path = new BackupEventLog().LogPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+    }
+
+    private async void InstallSchedule_Click(object sender, RoutedEventArgs e) => await RunScheduleCommandAsync("schedule-install");
+    private async void RemoveSchedule_Click(object sender, RoutedEventArgs e) => await RunScheduleCommandAsync("schedule-remove");
+
+    private async Task RunScheduleCommandAsync(string command)
+    {
+        if (_configuration is null || string.IsNullOrWhiteSpace(_configurationPath)) return;
+        if (FindCliProject() is not { } cliProject)
+        {
+            ScheduleStatusText.Text = "CLI project not found. Use the CLI schedule-install command for this build.";
+            return;
+        }
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        start.ArgumentList.Add("run"); start.ArgumentList.Add("--project"); start.ArgumentList.Add(cliProject); start.ArgumentList.Add("--"); start.ArgumentList.Add(command); start.ArgumentList.Add(_configurationPath);
+        if (command == "schedule-install")
+        {
+            if (!TimeOnly.TryParse(ScheduleTimeText.Text, out var time))
+            {
+                ScheduleStatusText.Text = "Enter a valid local time, for example 02:00.";
+                return;
+            }
+            start.ArgumentList.Add(time.ToString("HH:mm"));
+        }
+        try
+        {
+            ScheduleStatusText.Text = "Updating Windows Task Scheduler…";
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the .NET CLI.");
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            var errorTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            ScheduleStatusText.Text = process.ExitCode == 0 ? await outputTask : await errorTask;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        {
+            ScheduleStatusText.Text = exception.Message;
+        }
+    }
+
+    private static string? FindCliProject()
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        {
+            var current = new DirectoryInfo(start);
+            while (current is not null)
+            {
+                var candidate = Path.Combine(current.FullName, "src", "HomeFileBackup.Cli", "HomeFileBackup.Cli.csproj");
+                if (File.Exists(candidate)) return candidate;
+                current = current.Parent;
+            }
+        }
+        return null;
+    }
+
+    private static async Task TryLogEventAsync(BackupEventLog log, string? runId, string status, BackupKind kind, string details)
+    {
+        try { await log.AppendAsync(runId ?? $"unknown-{Guid.NewGuid():N}", status, kind.ToString(), "", details); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double size = bytes;
+        var unit = 0;
+        while (size >= 1024 && unit < units.Length - 1) { size /= 1024; unit++; }
+        return $"{size:0.0} {units[unit]}";
     }
 
     private void FolderCheck_Changed(object sender, RoutedEventArgs e)
@@ -374,6 +691,7 @@ public partial class MainWindow : Window
                 : $"Excludes: {string.Join(", ", source.ExcludePatterns)}";
             SourceRows.Add(new SourceRow(source, source.Name ?? Path.GetFileName(source.Path), source.Path, exclusions));
         }
+        SourceCountText.Text = _sources.Count.ToString("N0");
     }
 
     private void RecalculateTreeStates()
@@ -486,3 +804,13 @@ public partial class MainWindow : Window
 }
 
 public sealed record SourceRow(SourceDefinition Source, string Name, string Path, string ExclusionSummary);
+
+public sealed record RunHistoryRow(BackupManifest Manifest)
+{
+    public string Started => (Manifest.StartedUtc ?? Manifest.CreatedUtc).ToLocalTime().ToString("g");
+    public string Kind => Manifest.Kind.ToString();
+    public string Result => Manifest.Verified ? Manifest.IsComplete ? "Verified" : "Verified · issues" : "Not verified";
+    public int FileCount => Manifest.Files.Count;
+    public int IssueCount => Manifest.Issues.Count;
+    public string RunId => Manifest.RunId;
+}
