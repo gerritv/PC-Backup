@@ -60,6 +60,7 @@ The first implementation should favor a simple, documented container/repository 
 4. **Scheduling and retention:** per-PC scheduling, free-space handling, retention, and resilient cleanup based on the manual review.
 5. **VSS and integrity scrubbing:** snapshot-based reads and scheduled checksum scrubs.
 6. **Reflect interoperability research:** investigate reading `.mrimgx` only if it remains valuable; keep independent of the native format.
+7. **Windows installer:** package the GUI as an MSI with standard install/uninstall support and publish it alongside the portable release zip.
 
 ## Open decisions for implementation
 
