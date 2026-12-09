@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to build and publish
+        required: true
+        default: v0.9.0
 
 permissions:
   contents: write
@@ -15,6 +21,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install .NET 10 SDK
         uses: actions/setup-dotnet@v4
@@ -23,8 +31,10 @@ jobs:
 
       - name: Publish self-contained Windows GUI
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
+          $version = $env:RELEASE_TAG.TrimStart("v")
           dotnet publish src/HomeFileBackup.Gui/HomeFileBackup.Gui.csproj `
             --configuration Release `
             --runtime win-x64 `
@@ -40,4 +50,12 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" "publish/HomeFileBackup-win-x64.zip" --generate-notes --title "${{ github.ref_name }}"
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          gh release view $env:RELEASE_TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG --generate-notes --title $env:RELEASE_TAG
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $env:RELEASE_TAG publish/HomeFileBackup-win-x64.zip --clobber
