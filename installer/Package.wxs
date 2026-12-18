@@ -1,0 +1,25 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Home File Backup" Manufacturer="Home File Backup" Version="$(ProductVersion)" UpgradeCode="F64D17AF-859A-4E08-90C9-A1AA0FD029A1" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Home File Backup is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Home File Backup" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Home File Backup" />
+    </StandardDirectory>
+    <Feature Id="Main" Title="Home File Backup" Level="1">
+      <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+  <Fragment>
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E9B44505-9670-4337-9DF9-03F821741CA0">
+      <Shortcut Id="ApplicationShortcut" Name="Home File Backup" Target="[INSTALLFOLDER]HomeFileBackup.Gui.exe" WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKLM" Key="Software\HomeFileBackup" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(PublishDir)\**" />
+    </ComponentGroup>
+  </Fragment>
+</Wix>

@@ -48,6 +48,8 @@ public sealed record RepositoryRetentionPreview(
     IReadOnlyList<RetentionSetPreview> Sets,
     IReadOnlyList<RetentionProtectedRun> ProtectedRuns);
 
+public sealed record RepositoryRetentionResult(int DeletedRuns, int DeletedObjects, long ReclaimedBytes);
+
 /// <summary>Integrity and conservative interrupted-run diagnostics for a backup repository.</summary>
 public sealed class RepositoryDiagnostics
 {
@@ -55,14 +57,15 @@ public sealed class RepositoryDiagnostics
 
     public async Task<RepositoryRetentionPreview> PreviewRetentionAsync(
         BackupRepository repository,
-        int keepFullSets = 2,
+        int? keepFullSets = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(repository);
-        if (keepFullSets < 1)
+        var keepCount = keepFullSets ?? 2;
+        if (keepCount < 1)
             throw new ArgumentOutOfRangeException(nameof(keepFullSets), "At least one Full set must be retained.");
         if (!Directory.Exists(repository.RootPath))
-            return new RepositoryRetentionPreview(keepFullSets, null, "Repository directory does not exist.", [], []);
+            return new RepositoryRetentionPreview(keepCount, null, "Repository directory does not exist.", [], []);
 
         await using (AcquireRepositoryLock(repository))
         {
@@ -71,7 +74,7 @@ public sealed class RepositoryDiagnostics
                 .Where(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete)
                 .OrderByDescending(run => run.CreatedUtc)
                 .ToArray();
-            var retainedIds = fullRuns.Take(keepFullSets)
+            var retainedIds = fullRuns.Take(keepCount)
                 .Select(run => run.RunId)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var assignedRunIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -114,8 +117,74 @@ public sealed class RepositoryDiagnostics
                 .Where(run => !assignedRunIds.Contains(run.RunId))
                 .Select(run => new RetentionProtectedRun(run.RunId, run.Kind, run.CreatedUtc))
                 .ToArray();
-            return new RepositoryRetentionPreview(keepFullSets, availableBytes, availableSpaceError, sets, protectedRuns);
+            return new RepositoryRetentionPreview(keepCount, availableBytes, availableSpaceError, sets, protectedRuns);
         }
+    }
+
+    public async Task<RepositoryRetentionResult> ApplyRetentionAsync(
+        BackupRepository repository,
+        int keepFullSets,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        if (keepFullSets < 1) throw new ArgumentOutOfRangeException(nameof(keepFullSets));
+        if (!Directory.Exists(repository.RootPath)) throw new DirectoryNotFoundException(repository.RootPath);
+        await using var repositoryLock = AcquireRepositoryLock(repository);
+        var runs = await repository.ListRunsAsync(cancellationToken);
+        var fullRuns = runs.Where(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete)
+            .OrderByDescending(run => run.CreatedUtc).ToArray();
+        var retained = fullRuns.Take(keepFullSets).Select(run => run.RunId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var full in fullRuns)
+        {
+            var setRuns = runs.Where(run => run.RunId.Equals(full.RunId, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(run.BaseRunId, full.RunId, StringComparison.OrdinalIgnoreCase)).ToArray();
+            foreach (var run in setRuns)
+            {
+                if (!retained.Contains(full.RunId)) candidates.Add(run.RunId);
+            }
+        }
+
+        var refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var run in runs.Where(run => !candidates.Contains(run.RunId)))
+        foreach (var file in run.Files)
+        {
+            if (!IsValidSha256(file.Sha256)) throw new InvalidDataException($"Cannot safely prune: run {run.RunId} has an invalid object hash.");
+            refs.Add(file.Sha256);
+        }
+        // Validate all protected runs before deleting any run data.
+        foreach (var id in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var directory = Path.GetFullPath(Path.Combine(repository.RunsPath, id));
+            var runsRoot = Path.GetFullPath(repository.RunsPath) + Path.DirectorySeparatorChar;
+            if (!directory.StartsWith(runsRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsafe run directory encountered during retention.");
+        }
+
+        foreach (var id in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.Delete(Path.Combine(repository.RunsPath, id), recursive: true);
+        }
+
+        int deletedObjects = 0;
+        long reclaimed = 0;
+        // Interrupted staging may reference objects without a published run manifest.
+        // Keep all objects until recovery has accounted for that staging data.
+        if (Directory.Exists(repository.ObjectsPath) &&
+            (!Directory.Exists(repository.StagingPath) || !Directory.EnumerateFileSystemEntries(repository.StagingPath).Any()))
+        foreach (var objectFile in Directory.EnumerateFiles(repository.ObjectsPath, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var hash = Path.GetFileName(objectFile);
+            if (!IsValidSha256(hash) || refs.Contains(hash)) continue;
+            var info = new FileInfo(objectFile);
+            reclaimed = checked(reclaimed + info.Length);
+            info.Delete();
+            deletedObjects++;
+        }
+        return new RepositoryRetentionResult(candidates.Count, deletedObjects, reclaimed);
     }
 
     private static long GetAvailableFreeBytes(string path)

@@ -43,6 +43,34 @@ jobs:
             "-p:Version=$version" `
             --output publish/HomeFileBackup-win-x64
 
+      - name: Publish self-contained Windows CLI
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart("v")
+          dotnet publish src/HomeFileBackup.Cli/HomeFileBackup.Cli.csproj `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            "-p:Version=$version" `
+            --output publish/cli
+          Copy-Item publish/cli/HomeFileBackup.Cli.exe publish/HomeFileBackup-win-x64/
+
+      - name: Build MSI installer
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart("v")
+          dotnet build installer/HomeFileBackup.wixproj --configuration Release `
+            "-p:PublishDir=$((Resolve-Path publish/HomeFileBackup-win-x64).Path)" `
+            "-p:ProductVersion=$version"
+          $msi = Get-ChildItem installer/bin/Release -Filter HomeFileBackup-win-x64.msi -Recurse | Select-Object -First 1
+          if ($null -eq $msi) { throw "WiX did not produce the expected MSI." }
+          Copy-Item $msi.FullName publish/
+
       - name: Package release zip
         shell: pwsh
         run: Compress-Archive -Path publish/HomeFileBackup-win-x64/* -DestinationPath publish/HomeFileBackup-win-x64.zip
@@ -58,4 +86,4 @@ jobs:
             gh release create $env:RELEASE_TAG --generate-notes --title $env:RELEASE_TAG
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          gh release upload $env:RELEASE_TAG publish/HomeFileBackup-win-x64.zip --clobber
+          gh release upload $env:RELEASE_TAG publish/HomeFileBackup-win-x64.zip publish/HomeFileBackup-win-x64.msi --clobber

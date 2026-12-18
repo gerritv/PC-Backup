@@ -20,6 +20,13 @@ public sealed class FullBackupEngine
         var runId = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
         runIdCreated?.Invoke(runId);
         var repository = new BackupRepository(configuration);
+        if (configuration.MinimumFreeSpaceGiB > 0)
+        {
+            var available = RepositorySpace.GetAvailableBytes(repository.RootPath);
+            var threshold = checked(configuration.MinimumFreeSpaceGiB * 1024L * 1024 * 1024);
+            if (available < threshold)
+                throw new IOException($"Backup stopped: repository has {available / (1024d * 1024 * 1024):N1} GiB free, below the configured {configuration.MinimumFreeSpaceGiB:N0} GiB minimum.");
+        }
         string? parentRunId = null;
         string? baseRunId = null;
         if (kind != BackupKind.Full)

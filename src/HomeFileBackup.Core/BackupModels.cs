@@ -18,6 +18,8 @@ public sealed record BackupConfiguration
     public required string RepositoryPath { get; init; }
     public List<SourceDefinition> Sources { get; init; } = [];
     public BackupEmailNotification? EmailNotification { get; init; }
+    public int KeepFullSets { get; init; } = 2;
+    public long MinimumFreeSpaceGiB { get; init; } = 0;
 }
 
 public sealed record BackupEmailNotification
@@ -164,6 +166,11 @@ public static class BackupConfigurationStore
         {
             throw new InvalidDataException($"Unsupported configuration schema version: {configuration.SchemaVersion}.");
         }
+
+        if (configuration.KeepFullSets < 1)
+            throw new InvalidDataException("KeepFullSets must be at least 1.");
+        if (configuration.MinimumFreeSpaceGiB < 0)
+            throw new InvalidDataException("MinimumFreeSpaceGiB cannot be negative.");
 
         if (!IsSafeSegment(configuration.MachineId))
         {

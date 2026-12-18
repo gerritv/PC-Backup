@@ -187,6 +187,8 @@ public partial class MainWindow : Window
                 ConfigurationPathText.Text = _configurationPath;
                 RepositoryText.Text = $"Repository: {configuration.RepositoryPath}";
                 RepositoryPathSetting.Text = configuration.RepositoryPath;
+                MinimumFreeSpaceText.Text = configuration.MinimumFreeSpaceGiB.ToString();
+                KeepFullSetsText.Text = configuration.KeepFullSets.ToString();
                 var emailSettings = configuration.EmailNotification;
                 EmailNotificationsEnabledCheck.IsChecked = emailSettings?.Enabled == true;
                 EmailSubjectText.Text = string.IsNullOrWhiteSpace(emailSettings?.Subject)
@@ -281,6 +283,40 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void SaveRetentionSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null || string.IsNullOrWhiteSpace(_configurationPath)) return;
+        if (!long.TryParse(MinimumFreeSpaceText.Text, out var minimum) || minimum < 0 ||
+            !int.TryParse(KeepFullSetsText.Text, out var keep) || keep < 1)
+        { RetentionStatusText.Text = "Enter a minimum of 0 GiB and a keep count of at least 1."; return; }
+        try
+        {
+            _configuration = _configuration with { MinimumFreeSpaceGiB = minimum, KeepFullSets = keep, Sources = _sources.ToList() };
+            await BackupConfigurationStore.SaveReplacingAsync(_configuration, _configurationPath);
+            RetentionStatusText.Text = $"Saved. Backups stop below {minimum} GiB free; retention keeps {keep} Full set(s).";
+        }
+        catch (Exception exception) { RetentionStatusText.Text = $"Could not save settings: {exception.Message}"; }
+    }
+
+    private async void ApplyRetention_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null) return;
+        try
+        {
+            var diagnostics = new RepositoryDiagnostics();
+            var repository = new BackupRepository(_configuration);
+            var preview = await diagnostics.PreviewRetentionAsync(repository, _configuration.KeepFullSets);
+            var candidates = preview.Sets.Where(set => !set.WouldRetain).ToArray();
+            if (candidates.Length == 0) { RetentionStatusText.Text = "No older Full sets need deletion."; return; }
+            var answer = MessageBox.Show(this, $"Delete {candidates.Length} old Full set(s) and their dependent runs? Objects not referenced by remaining runs will also be removed. This cannot be undone.", "Delete retained backups", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.Yes) return;
+            var result = await diagnostics.ApplyRetentionAsync(repository, _configuration.KeepFullSets);
+            RetentionStatusText.Text = $"Deleted {result.DeletedRuns:N0} run(s), removed {result.DeletedObjects:N0} objects, reclaimed {FormatBytes(result.ReclaimedBytes)}.";
+            await RefreshHistoryAsync();
+        }
+        catch (Exception exception) { RetentionStatusText.Text = $"Retention could not complete: {exception.Message}"; }
+    }
+
     private async void TestEmail_Click(object sender, RoutedEventArgs e)
     {
         TestEmailButton.IsEnabled = false;
@@ -365,11 +401,23 @@ public partial class MainWindow : Window
                 });
             }, _backupCancellation.Token, created => runId = created), _backupCancellation.Token);
 
+            string retentionNote = "";
+            if (manifest.Verified && manifest.IsComplete)
+            {
+                try
+                {
+                    var result = await new RepositoryDiagnostics().ApplyRetentionAsync(new BackupRepository(_configuration), _configuration.KeepFullSets, _backupCancellation.Token);
+                    if (result.DeletedRuns > 0) retentionNote = $" Retention removed {result.DeletedRuns:N0} old run(s) and reclaimed {FormatBytes(result.ReclaimedBytes)}.";
+                }
+                catch (Exception exception) when (IsFileSystemException(exception) || exception is InvalidDataException or InvalidOperationException)
+                { retentionNote = $" Retention cleanup could not complete: {exception.Message}"; }
+            }
+
             RunProgressBar.IsIndeterminate = false;
             RunProgressBar.Value = 100;
             RunStatusText.Text = manifest.IsComplete ? "Backup verified" : "Backup finished with issues";
             RunDetailText.Text = $"{manifest.Files.Count:N0} files · {manifest.Issues.Count:N0} issue(s) · {DateTimeOffset.Now - started:g}";
-            StatusText.Text = $"{kind} run {manifest.RunId} {(manifest.IsComplete ? "completed and verified" : "verified with source issues")}.";
+            StatusText.Text = $"{kind} run {manifest.RunId} {(manifest.IsComplete ? "completed and verified" : "verified with source issues")}.{retentionNote}";
         }
         catch (OperationCanceledException)
         {
@@ -486,13 +534,16 @@ public partial class MainWindow : Window
     private async Task RunScheduleCommandAsync(string command)
     {
         if (_configuration is null || string.IsNullOrWhiteSpace(_configurationPath)) return;
-        if (FindCliProject() is not { } cliProject)
+        var installedCli = Path.Combine(AppContext.BaseDirectory, "HomeFileBackup.Cli.exe");
+        var cliProject = FindCliProject();
+        if (!File.Exists(installedCli) && cliProject is null)
         {
             ScheduleStatusText.Text = "CLI project not found. Use the CLI schedule-install command for this build.";
             return;
         }
-        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-        start.ArgumentList.Add("run"); start.ArgumentList.Add("--project"); start.ArgumentList.Add(cliProject); start.ArgumentList.Add("--"); start.ArgumentList.Add(command); start.ArgumentList.Add(_configurationPath);
+        var start = new ProcessStartInfo(File.Exists(installedCli) ? installedCli : "dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        if (!File.Exists(installedCli)) { start.ArgumentList.Add("run"); start.ArgumentList.Add("--project"); start.ArgumentList.Add(cliProject!); start.ArgumentList.Add("--"); }
+        start.ArgumentList.Add(command); start.ArgumentList.Add(_configurationPath);
         if (command == "schedule-install")
         {
             if (!TimeOnly.TryParse(ScheduleTimeText.Text, out var time))

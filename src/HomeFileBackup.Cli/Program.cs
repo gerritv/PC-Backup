@@ -6,6 +6,16 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using HomeFileBackup.Core;
 
+const string ScheduledRunLauncherScript = """
+Set shell = CreateObject("WScript.Shell")
+quote = Chr(34)
+command = ""
+For Each argument In WScript.Arguments
+  command = command & " " & quote & Replace(argument, quote, quote & quote) & quote
+Next
+shell.Run Mid(command, 2), 0, False
+""";
+
 if (args.Length >= 2 && Is(args[0], "config") && Is(args[1], "init"))
 {
     if (args.Length < 5)
@@ -65,7 +75,7 @@ if (command is null)
 
 if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup") &&
     !Is(command, "list") && !Is(command, "restore") && !Is(command, "verify") && !Is(command, "recover") &&
-    !Is(command, "retention-preview") && !Is(command, "schedule-preview") &&
+    !Is(command, "retention-preview") && !Is(command, "retention-apply") && !Is(command, "schedule-preview") &&
     !Is(command, "scheduled-run") && !Is(command, "schedule-install") && !Is(command, "schedule-remove"))
 {
     PrintUsage();
@@ -76,7 +86,7 @@ if (Is(command, "scan-config") && args.Length != 2 ||
     Is(command, "backup") && (args.Length < 2 || args.Length > 3) ||
     Is(command, "list") && args.Length != 2 ||
     Is(command, "restore") && args.Length != 4 ||
-    (Is(command, "verify") || Is(command, "recover") || Is(command, "retention-preview") ||
+    (Is(command, "verify") || Is(command, "recover") || Is(command, "retention-preview") || Is(command, "retention-apply") ||
         Is(command, "schedule-preview") || Is(command, "scheduled-run") || Is(command, "schedule-remove")) && args.Length != 2 ||
     Is(command, "schedule-install") && (args.Length < 2 || args.Length > 3))
 {
@@ -230,7 +240,7 @@ try
     if (Is(command, "retention-preview"))
     {
         var diagnostics = new RepositoryDiagnostics();
-        var preview = await diagnostics.PreviewRetentionAsync(repository, cancellationToken: cancellation.Token);
+        var preview = await diagnostics.PreviewRetentionAsync(repository, configuration.KeepFullSets, cancellation.Token);
         Console.WriteLine($"Retention preview for {repository.RootPath}");
         Console.WriteLine($"Policy: keep the {preview.KeepFullSets} newest verified, complete Full set(s), with all dependent runs.");
         if (preview.AvailableBytes is long availableBytes)
@@ -260,6 +270,21 @@ try
         }
         Console.WriteLine("Logical file data can count shared content more than once and is not an estimate of reclaimable disk space.");
         Console.WriteLine("Preview only: no runs or objects were changed or deleted.");
+        return 0;
+    }
+
+    if (Is(command, "retention-apply"))
+    {
+        var diagnostics = new RepositoryDiagnostics();
+        var preview = await diagnostics.PreviewRetentionAsync(repository, configuration.KeepFullSets, cancellation.Token);
+        var candidates = preview.Sets.Where(set => !set.WouldRetain).ToArray();
+        if (candidates.Length == 0) { Console.WriteLine("Retention found no old Full sets to delete."); return 0; }
+        Console.WriteLine($"Retention will delete {candidates.Length} old Full set(s) and their dependent runs using the configured keep count ({configuration.KeepFullSets}).");
+        foreach (var set in candidates) Console.WriteLine($"  {set.FullRunId} ({set.RunCount:N0} run(s))");
+        Console.Write("Type DELETE to continue: ");
+        if (!string.Equals(Console.ReadLine(), "DELETE", StringComparison.Ordinal)) { Console.WriteLine("Cancelled."); return 1; }
+        var result = await diagnostics.ApplyRetentionAsync(repository, configuration.KeepFullSets, cancellation.Token);
+        Console.WriteLine($"Deleted {result.DeletedRuns:N0} run(s), removed {result.DeletedObjects:N0} unreferenced object(s), reclaimed {FormatBytes(result.ReclaimedBytes)}.");
         return 0;
     }
 
@@ -301,6 +326,19 @@ try
         Console.WriteLine();
         Console.WriteLine($"Run: {manifest.RunId}");
         Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
+        if (manifest.Verified && manifest.IsComplete)
+        {
+            try
+            {
+                var pruned = await new RepositoryDiagnostics().ApplyRetentionAsync(repository, configuration.KeepFullSets, cancellation.Token);
+                if (pruned.DeletedRuns > 0)
+                    Console.WriteLine($"Retention: deleted {pruned.DeletedRuns:N0} old run(s), removed {pruned.DeletedObjects:N0} objects, reclaimed {FormatBytes(pruned.ReclaimedBytes)}.");
+            }
+            catch (Exception exception) when (IsExpectedIo(exception) || exception is InvalidOperationException or InvalidDataException)
+            {
+                Console.Error.WriteLine($"Retention cleanup could not complete; backup remains successful: {exception.Message}");
+            }
+        }
         if (manifest.ParentRunId is not null)
         {
             try
@@ -444,10 +482,24 @@ static async Task<int> InstallScheduleAsync(
         return 1;
     }
 
-    var action = QuoteCommandArgument(processPath);
+    var scheduledArguments = new List<string>();
     if (string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
-        action += " " + QuoteCommandArgument(assemblyPath);
-    action += $" scheduled-run {QuoteCommandArgument(Path.GetFullPath(configurationPath))}";
+        scheduledArguments.Add(assemblyPath);
+    scheduledArguments.Add("scheduled-run");
+    scheduledArguments.Add(Path.GetFullPath(configurationPath));
+
+    // Launch through Windows Script Host so the scheduled console CLI stays invisible
+    // even when the task runs interactively at sign-in.
+    var launcherPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "HomeFileBackup",
+        "scheduled-run.vbs");
+    Directory.CreateDirectory(Path.GetDirectoryName(launcherPath)!);
+    await File.WriteAllTextAsync(launcherPath, ScheduledRunLauncherScript, cancellationToken);
+    var launcherArguments = new List<string> { launcherPath, processPath };
+    launcherArguments.AddRange(scheduledArguments);
+    var action = QuoteCommandArgument(Path.Combine(Environment.SystemDirectory, "wscript.exe")) + " " +
+        string.Join(" ", launcherArguments.Select(QuoteCommandArgument));
 
     var taskPrefix = $"HomeFileBackup-{configuration.MachineId}";
     var dailyResult = await RunSchtasksAsync(
