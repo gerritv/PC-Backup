@@ -6,16 +6,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using HomeFileBackup.Core;
 
-const string ScheduledRunLauncherScript = """
-Set shell = CreateObject("WScript.Shell")
-quote = Chr(34)
-command = ""
-For Each argument In WScript.Arguments
-  command = command & " " & quote & Replace(argument, quote, quote & quote) & quote
-Next
-shell.Run Mid(command, 2), 0, False
-""";
-
 if (args.Length >= 2 && Is(args[0], "config") && Is(args[1], "init"))
 {
     if (args.Length < 5)
@@ -495,22 +485,26 @@ static async Task<int> InstallScheduleAsync(
         "HomeFileBackup",
         "scheduled-run.vbs");
     Directory.CreateDirectory(Path.GetDirectoryName(launcherPath)!);
-    await File.WriteAllTextAsync(launcherPath, ScheduledRunLauncherScript, cancellationToken);
-    var launcherArguments = new List<string> { launcherPath, processPath };
-    launcherArguments.AddRange(scheduledArguments);
+    var commandLine = string.Join(" ", new[] { processPath }.Concat(scheduledArguments).Select(QuoteCommandArgument));
+    var launcherScript = "Set shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"" +
+        commandLine.Replace("\"", "\"\"", StringComparison.Ordinal) + "\", 0, False\r\n";
+    await File.WriteAllTextAsync(launcherPath, launcherScript, cancellationToken);
     var action = QuoteCommandArgument(Path.Combine(Environment.SystemDirectory, "wscript.exe")) + " " +
-        string.Join(" ", launcherArguments.Select(QuoteCommandArgument));
+        QuoteCommandArgument(launcherPath);
 
     var taskPrefix = $"HomeFileBackup-{configuration.MachineId}";
-    var dailyResult = await RunSchtasksAsync(
-        ["/Create", "/SC", "DAILY", "/ST", dailyTime, "/TN", $"{taskPrefix}-Daily", "/TR", action, "/F", "/IT"],
-        cancellationToken);
+    var dailyArguments = new List<string> { "/Create", "/SC", "DAILY", "/ST", dailyTime, "/TN", $"{taskPrefix}-Daily", "/TR", action, "/F", "/IT" };
+    var logonArguments = new List<string> { "/Create", "/SC", "ONLOGON", "/TN", $"{taskPrefix}-OnLogon", "/TR", action, "/F", "/IT" };
+    if (configuration.UseVssSnapshots)
+    {
+        dailyArguments.AddRange(["/RL", "HIGHEST"]);
+        logonArguments.AddRange(["/RL", "HIGHEST"]);
+    }
+    var dailyResult = await RunSchtasksAsync(dailyArguments, cancellationToken);
     if (dailyResult != 0)
         return dailyResult;
 
-    var logonResult = await RunSchtasksAsync(
-        ["/Create", "/SC", "ONLOGON", "/TN", $"{taskPrefix}-OnLogon", "/TR", action, "/F", "/IT"],
-        cancellationToken);
+    var logonResult = await RunSchtasksAsync(logonArguments, cancellationToken);
     if (logonResult != 0)
     {
         Console.Error.WriteLine("The daily task was installed, but the sign-in catch-up task was not.");

@@ -16,6 +16,12 @@ public sealed class FullBackupEngine
         ArgumentNullException.ThrowIfNull(configuration);
         if (!Enum.IsDefined(kind))
             throw new ArgumentOutOfRangeException(nameof(kind));
+        if (configuration.UseVssSnapshots)
+        {
+            await using var snapshots = await VssSnapshotSet.CreateAsync(configuration.Sources, cancellationToken);
+            var snapshotConfiguration = snapshots.MapSources(configuration) with { UseVssSnapshots = false };
+            return await CreateAsync(snapshotConfiguration, kind, reportProgress, cancellationToken, runIdCreated);
+        }
         var startedUtc = DateTimeOffset.UtcNow;
         var runId = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
         runIdCreated?.Invoke(runId);

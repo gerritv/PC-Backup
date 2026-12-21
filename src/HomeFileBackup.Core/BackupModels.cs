@@ -20,6 +20,7 @@ public sealed record BackupConfiguration
     public BackupEmailNotification? EmailNotification { get; init; }
     public int KeepFullSets { get; init; } = 2;
     public long MinimumFreeSpaceGiB { get; init; } = 0;
+    public bool UseVssSnapshots { get; init; }
 }
 
 public sealed record BackupEmailNotification

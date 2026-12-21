@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Enumeration;
 using System.Text.Json;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Controls;
 using HomeFileBackup.Core;
@@ -189,6 +190,7 @@ public partial class MainWindow : Window
                 RepositoryPathSetting.Text = configuration.RepositoryPath;
                 MinimumFreeSpaceText.Text = configuration.MinimumFreeSpaceGiB.ToString();
                 KeepFullSetsText.Text = configuration.KeepFullSets.ToString();
+                UseVssSnapshotsCheck.IsChecked = configuration.UseVssSnapshots;
                 var emailSettings = configuration.EmailNotification;
                 EmailNotificationsEnabledCheck.IsChecked = emailSettings?.Enabled == true;
                 EmailSubjectText.Text = string.IsNullOrWhiteSpace(emailSettings?.Subject)
@@ -291,9 +293,10 @@ public partial class MainWindow : Window
         { RetentionStatusText.Text = "Enter a minimum of 0 GiB and a keep count of at least 1."; return; }
         try
         {
-            _configuration = _configuration with { MinimumFreeSpaceGiB = minimum, KeepFullSets = keep, Sources = _sources.ToList() };
+            _configuration = _configuration with { MinimumFreeSpaceGiB = minimum, KeepFullSets = keep,
+                UseVssSnapshots = UseVssSnapshotsCheck.IsChecked == true, Sources = _sources.ToList() };
             await BackupConfigurationStore.SaveReplacingAsync(_configuration, _configurationPath);
-            RetentionStatusText.Text = $"Saved. Backups stop below {minimum} GiB free; retention keeps {keep} Full set(s).";
+            RetentionStatusText.Text = $"Saved. Backups stop below {minimum} GiB free; retention keeps {keep} Full set(s). VSS is {( _configuration.UseVssSnapshots ? "enabled" : "disabled")}.";
         }
         catch (Exception exception) { RetentionStatusText.Text = $"Could not save settings: {exception.Message}"; }
     }
@@ -344,6 +347,26 @@ public partial class MainWindow : Window
         {
             await SaveConfigurationAsync();
             if (_dirty) return;
+        }
+
+        if (_configuration.UseVssSnapshots && !IsAdministrator())
+        {
+            var answer = MessageBox.Show(this,
+                "VSS snapshots require Administrator rights. Reopen Home File Backup with elevation, then start the backup again?",
+                "Administrator rights required", MessageBoxButton.YesNo, MessageBoxImage.Information);
+            if (answer == MessageBoxResult.Yes)
+            {
+                try
+                {
+                    var elevated = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
+                    elevated.ArgumentList.Add(_configurationPath!);
+                    Process.Start(elevated);
+                    Close();
+                }
+                catch (System.ComponentModel.Win32Exception exception)
+                { StatusText.Text = exception.NativeErrorCode == 1223 ? "Elevation was cancelled; no backup was started." : exception.Message; }
+            }
+            return;
         }
 
         var kindName = (BackupKindCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Full";
@@ -553,6 +576,19 @@ public partial class MainWindow : Window
             }
             start.ArgumentList.Add(time.ToString("HH:mm"));
         }
+        if (command == "schedule-install" && _configuration.UseVssSnapshots && !IsAdministrator())
+        {
+            try
+            {
+                var elevated = new ProcessStartInfo(start.FileName) { UseShellExecute = true, Verb = "runas", WorkingDirectory = start.WorkingDirectory };
+                foreach (var argument in start.ArgumentList) elevated.ArgumentList.Add(argument);
+                Process.Start(elevated);
+                ScheduleStatusText.Text = "Approve the Administrator prompt to install the VSS enabled schedule.";
+            }
+            catch (System.ComponentModel.Win32Exception exception)
+            { ScheduleStatusText.Text = exception.NativeErrorCode == 1223 ? "Elevation was cancelled; the schedule was not changed." : exception.Message; }
+            return;
+        }
         try
         {
             ScheduleStatusText.Text = "Updating Windows Task Scheduler…";
@@ -566,6 +602,12 @@ public partial class MainWindow : Window
         {
             ScheduleStatusText.Text = exception.Message;
         }
+    }
+
+    private static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
     private static string? FindCliProject()
