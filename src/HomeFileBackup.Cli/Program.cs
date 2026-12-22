@@ -509,15 +509,22 @@ static async Task<int> InstallScheduleAsync(
 
     var processPath = Environment.ProcessPath;
     var assemblyPath = Assembly.GetEntryAssembly()?.Location;
-    if (string.IsNullOrWhiteSpace(processPath) || string.IsNullOrWhiteSpace(assemblyPath))
+    if (string.IsNullOrWhiteSpace(processPath))
     {
-        Console.Error.WriteLine("Could not determine the running CLI paths needed to create a scheduled task.");
+        Console.Error.WriteLine("Could not determine the running CLI path needed to create a scheduled task.");
+        return 1;
+    }
+
+    var launchedByDotnet = string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase);
+    if (launchedByDotnet && string.IsNullOrWhiteSpace(assemblyPath))
+    {
+        Console.Error.WriteLine("Could not determine the CLI assembly path needed to create a scheduled task.");
         return 1;
     }
 
     var scheduledArguments = new List<string>();
-    if (string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
-        scheduledArguments.Add(assemblyPath);
+    if (launchedByDotnet)
+        scheduledArguments.Add(assemblyPath!);
     scheduledArguments.Add("scheduled-run");
     scheduledArguments.Add(Path.GetFullPath(configurationPath));
 
