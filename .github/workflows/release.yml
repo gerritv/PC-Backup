@@ -67,7 +67,7 @@ jobs:
           dotnet build installer/HomeFileBackup.wixproj --configuration Release `
             "-p:PublishDir=$((Resolve-Path publish/HomeFileBackup-win-x64).Path)" `
             "-p:ProductVersion=$version"
-          $msi = Get-ChildItem installer/bin/Release -Filter HomeFileBackup-win-x64.msi -Recurse | Select-Object -First 1
+          $msi = Get-ChildItem installer/bin -Filter HomeFileBackup-win-x64.msi -Recurse | Select-Object -First 1
           if ($null -eq $msi) { throw "WiX did not produce the expected MSI." }
           Copy-Item $msi.FullName publish/
 
