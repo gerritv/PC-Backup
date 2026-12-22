@@ -56,6 +56,24 @@ public sealed record BackupProgress(
     long TotalBytes,
     TimeSpan Elapsed);
 
+public sealed record BackupIoStatistics
+{
+    public long SourceBytesRead { get; init; }
+    public TimeSpan SourceReadDuration { get; init; }
+    public long RepositoryBytesWritten { get; init; }
+    public TimeSpan RepositoryWriteDuration { get; init; }
+
+    [JsonIgnore]
+    public double? SourceReadMiBPerSecond => SourceReadDuration > TimeSpan.Zero
+        ? SourceBytesRead / (1024d * 1024d) / SourceReadDuration.TotalSeconds
+        : null;
+
+    [JsonIgnore]
+    public double? RepositoryWriteMiBPerSecond => RepositoryWriteDuration > TimeSpan.Zero
+        ? RepositoryBytesWritten / (1024d * 1024d) / RepositoryWriteDuration.TotalSeconds
+        : null;
+}
+
 /// <summary>A complete point-in-time namespace; objects hold the file content.</summary>
 public sealed record BackupManifest
 {
@@ -72,6 +90,7 @@ public sealed record BackupManifest
     public List<ManifestSource> Sources { get; init; } = [];
     public List<ManifestFile> Files { get; init; } = [];
     public List<ScanIssue> Issues { get; init; } = [];
+    public BackupIoStatistics IoStatistics { get; init; } = new();
 }
 
 public sealed record ManifestSource

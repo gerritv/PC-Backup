@@ -63,6 +63,9 @@ if (command is null)
     return 0;
 }
 
+if (Is(command, "scheduled-run"))
+    ScheduledConsole.Hide();
+
 if (!Is(command, "scan") && !Is(command, "scan-config") && !Is(command, "backup") &&
     !Is(command, "list") && !Is(command, "restore") && !Is(command, "verify") && !Is(command, "recover") &&
     !Is(command, "retention-preview") && !Is(command, "retention-apply") && !Is(command, "schedule-preview") &&
@@ -164,6 +167,7 @@ try
             Console.WriteLine($"  Type/status:   {run.Kind} / {(run.IsComplete ? "Complete" : "Incomplete")}");
             Console.WriteLine($"  Verified:      {run.Verified}");
             Console.WriteLine($"  Files stored:  {run.Files.Count:N0}");
+            Console.WriteLine($"  I/O:           {FormatIoStatistics(run.IoStatistics)}");
             if (run.ParentRunId is not null && runsById.TryGetValue(run.ParentRunId, out var parent))
             {
                 PrintManifestChanges(run, parent, "  ");
@@ -316,6 +320,7 @@ try
         Console.WriteLine();
         Console.WriteLine($"Run: {manifest.RunId}");
         Console.WriteLine($"Files stored: {manifest.Files.Count:N0}");
+        Console.WriteLine($"I/O: {FormatIoStatistics(manifest.IoStatistics)}");
         if (manifest.Verified && manifest.IsComplete)
         {
             try
@@ -351,13 +356,13 @@ try
                 $"Run was published with verified={manifest.Verified}, complete={manifest.IsComplete}, and {manifest.Issues.Count:N0} source issue(s).");
             if (isScheduledInvocation)
                 await TrySendScheduledEmailAsync(configuration, "Failed", kind.Value.ToString(), manifest.RunId,
-                    $"The run was verified={manifest.Verified}, complete={manifest.IsComplete}, with {manifest.Files.Count:N0} files and {manifest.Issues.Count:N0} source issue(s).\n\n" +
+                    $"The run was verified={manifest.Verified}, complete={manifest.IsComplete}, with {manifest.Files.Count:N0} files and {manifest.Issues.Count:N0} source issue(s).\n{FormatIoStatistics(manifest.IoStatistics)}\n\n" +
                     string.Join(Environment.NewLine, manifest.Issues.Take(30).Select(issue => $"{issue.Path}: {issue.Message}")));
         }
         else if (isScheduledInvocation)
         {
             await TrySendScheduledEmailAsync(configuration, "Success", kind.Value.ToString(), manifest.RunId,
-                $"Result: {(manifest.Verified ? "Verified" : "Not verified")} / Complete\nFiles: {manifest.Files.Count:N0}\nSource issues: {manifest.Issues.Count:N0}\nStarted: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}");
+                $"Result: {(manifest.Verified ? "Verified" : "Not verified")} / Complete\nFiles: {manifest.Files.Count:N0}\nSource issues: {manifest.Issues.Count:N0}\n{FormatIoStatistics(manifest.IoStatistics)}\nStarted: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}");
         }
         return manifest.IsComplete && manifest.Verified ? 0 : 2;
     }
@@ -444,11 +449,49 @@ static async Task TrySendScheduledEmailAsync(
     {
         await new BackupEmailNotifier().SendRunResultAsync(configuration, status, backupType, runId, details);
         if (configuration.EmailNotification is { Enabled: true })
+        {
             Console.Error.WriteLine($"Sent scheduled backup {status.ToLowerInvariant()} email.");
+            await TryLogScheduledEmailAsync(configuration, "OutlookAccepted", status, backupType, runId,
+                "Outlook accepted the Send call without reporting an error.");
+        }
     }
     catch (Exception exception)
     {
         Console.Error.WriteLine($"Could not send scheduled backup email: {exception.Message}");
+        await TryLogScheduledEmailAsync(configuration, "Failed", status, backupType, runId, exception.ToString());
+    }
+}
+
+static async Task TryLogScheduledEmailAsync(
+    BackupConfiguration configuration,
+    string result,
+    string backupStatus,
+    string backupType,
+    string runId,
+    string details)
+{
+    try
+    {
+        var logDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "HomeFileBackup", "Logs");
+        Directory.CreateDirectory(logDirectory);
+        var record = new
+        {
+            OccurredUtc = DateTimeOffset.UtcNow,
+            Result = result,
+            BackupStatus = backupStatus,
+            BackupType = backupType,
+            RunId = runId,
+            MachineId = configuration.MachineId,
+            Details = details
+        };
+        var line = JsonSerializer.Serialize(record) + Environment.NewLine;
+        await File.AppendAllTextAsync(Path.Combine(logDirectory, "scheduled-email-events.jsonl"), line);
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine($"Could not write the scheduled email event log: {exception.Message}");
     }
 }
 
@@ -478,19 +521,9 @@ static async Task<int> InstallScheduleAsync(
     scheduledArguments.Add("scheduled-run");
     scheduledArguments.Add(Path.GetFullPath(configurationPath));
 
-    // Launch through Windows Script Host so the scheduled console CLI stays invisible
-    // even when the task runs interactively at sign-in.
-    var launcherPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "HomeFileBackup",
-        "scheduled-run.vbs");
-    Directory.CreateDirectory(Path.GetDirectoryName(launcherPath)!);
-    var commandLine = string.Join(" ", new[] { processPath }.Concat(scheduledArguments).Select(QuoteCommandArgument));
-    var launcherScript = "Set shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"" +
-        commandLine.Replace("\"", "\"\"", StringComparison.Ordinal) + "\", 0, False\r\n";
-    await File.WriteAllTextAsync(launcherPath, launcherScript, cancellationToken);
-    var action = QuoteCommandArgument(Path.Combine(Environment.SystemDirectory, "wscript.exe")) + " " +
-        QuoteCommandArgument(launcherPath);
+    // Run the CLI directly. Scheduled-run hides its own console window and
+    // Task Scheduler waits for the CLI's actual exit code.
+    var action = string.Join(" ", new[] { processPath }.Concat(scheduledArguments).Select(QuoteCommandArgument));
 
     var taskPrefix = $"HomeFileBackup-{configuration.MachineId}";
     var dailyArguments = new List<string> { "/Create", "/SC", "DAILY", "/ST", dailyTime, "/TN", $"{taskPrefix}-Daily", "/TR", action, "/F", "/IT" };
@@ -509,6 +542,20 @@ static async Task<int> InstallScheduleAsync(
     {
         Console.Error.WriteLine("The daily task was installed, but the sign-in catch-up task was not.");
         return logonResult;
+    }
+
+    var oldLauncherPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "HomeFileBackup",
+        "scheduled-run.vbs");
+    try
+    {
+        if (File.Exists(oldLauncherPath))
+            File.Delete(oldLauncherPath);
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Tasks were installed, but the old VBScript launcher could not be removed: {exception.Message}");
     }
 
     Console.WriteLine($"Installed daily {dailyTime} and sign-in catch-up tasks for {configuration.MachineId}.");
@@ -573,6 +620,17 @@ static string QuoteCommandArgument(string value) =>
 
 static string FormatElapsed(TimeSpan elapsed) =>
     $"{(long)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+
+static string FormatIoStatistics(BackupIoStatistics statistics) =>
+    $"source read {FormatIoBytes(statistics.SourceBytesRead)} at {FormatIoRate(statistics.SourceReadMiBPerSecond)} " +
+    $"(active {statistics.SourceReadDuration:g}); repository object write {FormatIoBytes(statistics.RepositoryBytesWritten)} " +
+    $"at {FormatIoRate(statistics.RepositoryWriteMiBPerSecond)} (active {statistics.RepositoryWriteDuration:g})";
+
+static string FormatIoRate(double? rate) => rate is double value ? $"{value:N1} MiB/s" : "n/a";
+
+static string FormatIoBytes(long bytes) =>
+    bytes >= 1024L * 1024 * 1024 ? $"{bytes / (1024d * 1024 * 1024):N2} GiB" :
+    bytes >= 1024L * 1024 ? $"{bytes / (1024d * 1024):N1} MiB" : $"{bytes:N0} bytes";
 
 static string FormatBytes(long bytes) => $"{bytes / (1024d * 1024d * 1024d):N2} GiB ({bytes:N0} bytes)";
 

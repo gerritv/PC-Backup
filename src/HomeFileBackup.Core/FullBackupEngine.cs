@@ -107,6 +107,10 @@ public sealed class FullBackupEngine
 
             var totalBytes = scannedFiles.Sum(item => item.File.Length);
             long bytesProcessed = 0;
+            long sourceBytesRead = 0;
+            long sourceReadTicks = 0;
+            long repositoryBytesWritten = 0;
+            long repositoryWriteTicks = 0;
             var filesProcessed = 0;
             var manifestFiles = new List<ManifestFile>(scannedFiles.Count);
             var verifiedObjects = new HashSet<string>(StringComparer.Ordinal);
@@ -134,8 +138,14 @@ public sealed class FullBackupEngine
                         var buffer = new byte[BufferSize];
                         sourceLength = 0;
                         int read;
-                        while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+                        while (true)
                         {
+                            var readStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                            read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                            sourceReadTicks += System.Diagnostics.Stopwatch.GetElapsedTime(readStarted).Ticks;
+                            if (read == 0)
+                                break;
+                            sourceBytesRead += read;
                             hasher.AppendData(buffer, 0, read);
                             sourceLength += read;
                             bytesProcessed += read;
@@ -186,13 +196,24 @@ public sealed class FullBackupEngine
                             var buffer = new byte[BufferSize];
                             copiedLength = 0;
                             int read;
-                            while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+                            while (true)
                             {
+                                var readStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                                read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                                sourceReadTicks += System.Diagnostics.Stopwatch.GetElapsedTime(readStarted).Ticks;
+                                if (read == 0)
+                                    break;
+                                sourceBytesRead += read;
+                                var writeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                                 await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                                repositoryWriteTicks += System.Diagnostics.Stopwatch.GetElapsedTime(writeStarted).Ticks;
+                                repositoryBytesWritten += read;
                                 copyHasher.AppendData(buffer, 0, read);
                                 copiedLength += read;
                             }
+                            var flushStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                             await output.FlushAsync(cancellationToken);
+                            repositoryWriteTicks += System.Diagnostics.Stopwatch.GetElapsedTime(flushStarted).Ticks;
                             copiedHash = Convert.ToHexString(copyHasher.GetHashAndReset()).ToLowerInvariant();
                         }
 
@@ -266,7 +287,14 @@ public sealed class FullBackupEngine
                 IsComplete = issues.All(issue => issue.Kind == ScanIssueKind.ReparsePointSkipped),
                 Sources = sources,
                 Files = manifestFiles,
-                Issues = issues
+                Issues = issues,
+                IoStatistics = new BackupIoStatistics
+                {
+                    SourceBytesRead = sourceBytesRead,
+                    SourceReadDuration = TimeSpan.FromTicks(sourceReadTicks),
+                    RepositoryBytesWritten = repositoryBytesWritten,
+                    RepositoryWriteDuration = TimeSpan.FromTicks(repositoryWriteTicks)
+                }
             };
 
             reportProgress?.Invoke(new BackupProgress(BackupProgressPhase.Publishing, finalRunPath,

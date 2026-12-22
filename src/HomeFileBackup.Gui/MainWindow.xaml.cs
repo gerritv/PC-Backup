@@ -439,7 +439,7 @@ public partial class MainWindow : Window
             RunProgressBar.IsIndeterminate = false;
             RunProgressBar.Value = 100;
             RunStatusText.Text = manifest.IsComplete ? "Backup verified" : "Backup finished with issues";
-            RunDetailText.Text = $"{manifest.Files.Count:N0} files · {manifest.Issues.Count:N0} issue(s) · {DateTimeOffset.Now - started:g}";
+            RunDetailText.Text = $"{manifest.Files.Count:N0} files · {manifest.Issues.Count:N0} issue(s) · {DateTimeOffset.Now - started:g}\n{FormatIoStatistics(manifest.IoStatistics)}";
             StatusText.Text = $"{kind} run {manifest.RunId} {(manifest.IsComplete ? "completed and verified" : "verified with source issues")}.{retentionNote}";
         }
         catch (OperationCanceledException)
@@ -504,7 +504,7 @@ public partial class MainWindow : Window
         }
         var manifest = row.Manifest;
         RestoreSelectedButton.IsEnabled = manifest.Verified;
-        RunIssuesText.Text = $"Started: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}\nType: {manifest.Kind}\nResult: {(manifest.Verified ? "Verified" : "Not verified")} / {(manifest.IsComplete ? "Complete" : "Incomplete")}\nFiles: {manifest.Files.Count:N0}\nRun ID: {manifest.RunId}\n\n" +
+        RunIssuesText.Text = $"Started: {(manifest.StartedUtc ?? manifest.CreatedUtc).ToLocalTime():g}\nFinished: {manifest.CreatedUtc.ToLocalTime():g}\nType: {manifest.Kind}\nResult: {(manifest.Verified ? "Verified" : "Not verified")} / {(manifest.IsComplete ? "Complete" : "Incomplete")}\nFiles: {manifest.Files.Count:N0}\nRun ID: {manifest.RunId}\nI/O: {FormatIoStatistics(manifest.IoStatistics)}\n\n" +
             (manifest.Issues.Count == 0 ? "No source issues recorded." : string.Join(Environment.NewLine, manifest.Issues.Select(issue => $"[{issue.Kind}] {issue.Path}\n  {issue.Message}")));
     }
 
@@ -639,6 +639,13 @@ public partial class MainWindow : Window
         while (size >= 1024 && unit < units.Length - 1) { size /= 1024; unit++; }
         return $"{size:0.0} {units[unit]}";
     }
+
+    private static string FormatIoStatistics(BackupIoStatistics statistics) =>
+        $"Source read {FormatBytes(statistics.SourceBytesRead)} at {FormatIoRate(statistics.SourceReadMiBPerSecond)} " +
+        $"(active {statistics.SourceReadDuration:g}); repository object write {FormatBytes(statistics.RepositoryBytesWritten)} " +
+        $"at {FormatIoRate(statistics.RepositoryWriteMiBPerSecond)} (active {statistics.RepositoryWriteDuration:g})";
+
+    private static string FormatIoRate(double? rate) => rate is double value ? $"{value:N1} MiB/s" : "n/a";
 
     private void FolderCheck_Changed(object sender, RoutedEventArgs e)
     {
@@ -905,5 +912,7 @@ public sealed record RunHistoryRow(BackupManifest Manifest)
     public string Result => Manifest.Verified ? Manifest.IsComplete ? "Verified" : "Verified · issues" : "Not verified";
     public int FileCount => Manifest.Files.Count;
     public int IssueCount => Manifest.Issues.Count;
+    public string SourceReadRate => Manifest.IoStatistics.SourceReadMiBPerSecond is double rate ? $"{rate:N1} MiB/s" : "n/a";
+    public string RepositoryWriteRate => Manifest.IoStatistics.RepositoryWriteMiBPerSecond is double rate ? $"{rate:N1} MiB/s" : "n/a";
     public string RunId => Manifest.RunId;
 }
