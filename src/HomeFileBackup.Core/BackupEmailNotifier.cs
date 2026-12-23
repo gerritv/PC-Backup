@@ -64,7 +64,21 @@ public sealed class BackupEmailNotifier
         if (addresses.Length == 0)
             throw new InvalidOperationException("Add at least one valid email recipient in Settings.");
 
-        await SendOnOutlookSta(addresses, subject, body);
+        const int outlookStartupAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await SendOnOutlookSta(addresses, subject, body);
+                return;
+            }
+            catch (COMException exception) when (
+                exception.HResult == unchecked((int)0x80080005) && attempt < outlookStartupAttempts)
+            {
+                // Outlook can briefly reject COM activation while its local server is starting.
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            }
+        }
     }
 
     [SupportedOSPlatform("windows")]

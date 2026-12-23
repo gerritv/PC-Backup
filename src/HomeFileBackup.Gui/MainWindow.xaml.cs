@@ -301,6 +301,94 @@ public partial class MainWindow : Window
         catch (Exception exception) { RetentionStatusText.Text = $"Could not save settings: {exception.Message}"; }
     }
 
+    private async void ScanSources_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null || _sources.Count == 0) return;
+        ScanSourcesButton.IsEnabled = false;
+        ScanResultsGrid.ItemsSource = null;
+        var rows = new List<SourceScanRow>();
+        try
+        {
+            MaintenanceStatusText.Text = "Scanning configured sources…";
+            var scanner = new SourceScanner();
+            foreach (var source in _sources.ToArray())
+            {
+                MaintenanceStatusText.Text = $"Scanning {source.Name}: {source.Path}";
+                var result = await Task.Run(() => scanner.Scan(source.Path, excludePatterns: source.ExcludePatterns));
+                var totalBytes = result.LocalFiles.Sum(file => file.Length);
+                var largest = result.LocalFiles.OrderByDescending(file => file.Length).Take(3)
+                    .Select(file => $"{Path.GetFileName(file.FullPath)} ({FormatBytes(file.Length)})");
+                rows.Add(new SourceScanRow(source.Name ?? source.Path, source.Path, result.LocalFiles.Count,
+                    totalBytes, FormatBytes(totalBytes), result.ExclusionMatches, result.Issues.Count,
+                    string.Join(Environment.NewLine, largest)));
+                ScanResultsGrid.ItemsSource = rows.ToArray();
+            }
+
+            var count = rows.Sum(row => row.FileCount);
+            var bytes = rows.Sum(row => row.SizeBytes);
+            MaintenanceStatusText.Text = $"Scan complete: {count:N0} files, {FormatBytes(bytes)}, " +
+                $"{rows.Sum(row => row.ExcludedCount):N0} exclusions, {rows.Sum(row => row.IssueCount):N0} issues. Excluded files are not included in size totals.";
+        }
+        catch (Exception exception)
+        {
+            MaintenanceStatusText.Text = $"Scan could not complete: {exception.Message}";
+        }
+        finally
+        {
+            ScanSourcesButton.IsEnabled = true;
+        }
+    }
+
+    private void CleanLog_Click(object sender, RoutedEventArgs e)
+    {
+        var logDirectory = Path.GetDirectoryName(new BackupEventLog().LogPath)!;
+        var logFiles = new[] { new BackupEventLog().LogPath, Path.Combine(logDirectory, "scheduled-email-events.jsonl") };
+        var existing = logFiles.Where(File.Exists).ToArray();
+        if (existing.Length == 0)
+        {
+            MaintenanceStatusText.Text = "There are no local log files to clean.";
+            return;
+        }
+
+        var answer = MessageBox.Show(this, $"Delete {existing.Length} local log file(s)? This cannot be undone.",
+            "Clean local logs", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.Yes) return;
+        try
+        {
+            foreach (var path in existing) File.Delete(path);
+            EventLogText.Text = "No failure events loaded.";
+            MaintenanceStatusText.Text = $"Deleted {existing.Length} local log file(s).";
+        }
+        catch (Exception exception)
+        {
+            MaintenanceStatusText.Text = $"Could not clean logs: {exception.Message}";
+        }
+    }
+
+    private async void ApplyMaintenanceRetention_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configuration is null) return;
+        try
+        {
+            var diagnostics = new RepositoryDiagnostics();
+            var repository = new BackupRepository(_configuration);
+            var preview = await diagnostics.PreviewRetentionAsync(repository, _configuration.KeepFullSets);
+            if (preview.Sets.Count == 0) { MaintenanceStatusText.Text = "No verified Full backup sets were found."; return; }
+            var selection = new RetentionPreviewWindow(preview) { Owner = this };
+            if (selection.ShowDialog() != true) return;
+            var selected = selection.SelectedSets;
+            if (selected.Count == 0) { MaintenanceStatusText.Text = "No backup sets selected."; return; }
+            var answer = MessageBox.Show(this,
+                $"Delete {selected.Count} selected Full set(s) and their dependent runs from:\n{repository.RootPath}\n\nObjects still referenced by other runs will be kept. This cannot be undone.",
+                "Delete selected backups", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.Yes) return;
+            var result = await diagnostics.DeleteFullSetsAsync(repository, selected.Select(set => set.RunId).ToArray());
+            MaintenanceStatusText.Text = $"Deleted {result.DeletedRuns:N0} run(s), removed {result.DeletedObjects:N0} objects, reclaimed {FormatBytes(result.ReclaimedBytes)}.";
+            await RefreshHistoryAsync();
+        }
+        catch (Exception exception) { MaintenanceStatusText.Text = $"Backup cleanup could not complete: {exception.Message}"; }
+    }
+
     private async void ApplyRetention_Click(object sender, RoutedEventArgs e)
     {
         if (_configuration is null) return;
@@ -902,6 +990,9 @@ public partial class MainWindow : Window
     private static bool IsFileSystemException(Exception exception) =>
         exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException;
 }
+
+public sealed record SourceScanRow(string SourceName, string Path, int FileCount, long SizeBytes,
+    string TotalSize, int ExcludedCount, int IssueCount, string LargestFiles);
 
 public sealed record SourceRow(SourceDefinition Source, string Name, string Path, string ExclusionSummary);
 

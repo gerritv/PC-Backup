@@ -187,6 +187,65 @@ public sealed class RepositoryDiagnostics
         return new RepositoryRetentionResult(candidates.Count, deletedObjects, reclaimed);
     }
 
+    public async Task<RepositoryRetentionResult> DeleteFullSetsAsync(
+        BackupRepository repository,
+        IReadOnlyCollection<string> fullRunIds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        ArgumentNullException.ThrowIfNull(fullRunIds);
+        if (!Directory.Exists(repository.RootPath)) throw new DirectoryNotFoundException(repository.RootPath);
+        if (fullRunIds.Count == 0) return new RepositoryRetentionResult(0, 0, 0);
+        await using var repositoryLock = AcquireRepositoryLock(repository);
+        var runs = await repository.ListRunsAsync(cancellationToken);
+        var requested = fullRunIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var fullRuns = runs.Where(run => run.Kind == BackupKind.Full && run.Verified && run.IsComplete).ToArray();
+        var selected = fullRuns.Where(run => requested.Contains(run.RunId)).ToArray();
+        if (selected.Length != requested.Count)
+            throw new InvalidDataException("One or more selected backup sets are missing or are not verified Full sets.");
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var full in selected)
+        foreach (var run in runs.Where(run => run.RunId.Equals(full.RunId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(run.BaseRunId, full.RunId, StringComparison.OrdinalIgnoreCase)))
+            candidates.Add(run.RunId);
+
+        var refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var run in runs.Where(run => !candidates.Contains(run.RunId)))
+        foreach (var file in run.Files)
+        {
+            if (!IsValidSha256(file.Sha256)) throw new InvalidDataException($"Cannot safely prune: run {run.RunId} has an invalid object hash.");
+            refs.Add(file.Sha256);
+        }
+        foreach (var id in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var directory = Path.GetFullPath(Path.Combine(repository.RunsPath, id));
+            var runsRoot = Path.GetFullPath(repository.RunsPath) + Path.DirectorySeparatorChar;
+            if (!directory.StartsWith(runsRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsafe run directory encountered during cleanup.");
+        }
+        foreach (var id in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.Delete(Path.Combine(repository.RunsPath, id), recursive: true);
+        }
+        var deletedObjects = 0;
+        long reclaimed = 0;
+        if (Directory.Exists(repository.ObjectsPath) &&
+            (!Directory.Exists(repository.StagingPath) || !Directory.EnumerateFileSystemEntries(repository.StagingPath).Any()))
+        foreach (var objectFile in Directory.EnumerateFiles(repository.ObjectsPath, "*", SearchOption.AllDirectories))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var hash = Path.GetFileName(objectFile);
+            if (!IsValidSha256(hash) || refs.Contains(hash)) continue;
+            var info = new FileInfo(objectFile);
+            reclaimed = checked(reclaimed + info.Length);
+            info.Delete();
+            deletedObjects++;
+        }
+        return new RepositoryRetentionResult(candidates.Count, deletedObjects, reclaimed);
+    }
+
     private static long GetAvailableFreeBytes(string path)
     {
         if (!OperatingSystem.IsWindows())
